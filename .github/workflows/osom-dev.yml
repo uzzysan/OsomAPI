@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
-          gh api "$api/pulls/23" | jq -e --arg sha "$GITHUB_SHA" '
+          gh api "$api/pulls/24" | jq -e --arg sha "$GITHUB_SHA" '
             .state == "open" and (.draft == false) and .head.sha == $sha and
             .head.repo.full_name == "uzzysan/OsomAPI" and
             .head.ref == "feat/admin-console" and .base.ref == "main"'
