@@ -472,13 +472,13 @@ function startConsole() {
       if (!value('username')) issue('username', 'Username', 'Enter a database user.');
       if (!input('port').validity.valid) issue('port', 'Port', 'Use 0–65535 or leave blank.');
     }
-    for (const key of remote ? ['password_env', 'token_env'] : ['token_env'])
-      if (value(key) && !identifier.test(value(key)))
-        issue(
-          key,
-          key === 'token_env' ? 'Caller token' : 'Password',
-          'Enter a variable name, never the secret.',
-        );
+    // These are environment variable names. Only the server resolves credentials.
+    const callerTokenVariable = value('token_env');
+    const databasePasswordVariable = value('password_env');
+    if (callerTokenVariable && !identifier.test(callerTokenVariable))
+      issue('token_env', 'Caller token', 'Enter a variable name, never the secret.');
+    if (remote && databasePasswordVariable && !identifier.test(databasePasswordVariable))
+      issue('password_env', 'Database access', 'Enter a variable name, never the secret.');
     if (input('archive_raw').checked && !value('raw_database'))
       issue('raw_database', 'Archive', 'Enter a SQLite file path.');
     if (showErrors(editor, errors, focus)) return null;
@@ -487,7 +487,7 @@ function startConsole() {
       enabled: input('enabled').checked,
       input_format: value('input_format'),
       allow_extra_fields: input('allow_extra_fields').checked,
-      token_env: value('token_env'),
+      token_env: callerTokenVariable,
       fields: mapping.fields,
       mappings: mapping.mappings,
       destination: {
@@ -497,7 +497,7 @@ function startConsole() {
         database: input('database').value,
         table: value('table'),
         username: input('username').value,
-        password_env: value('password_env'),
+        password_env: databasePasswordVariable,
         create_table: input('create_table').checked,
       },
       provider: value('provider') || null,
