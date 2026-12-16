@@ -19,10 +19,57 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup toolchain install 1.99.0 --profile minimal
+      - run: node --test osom-service/tests/admin.test.cjs
+      - run: cargo +1.99.0 test --workspace --locked
+
+  desktop:
+    name: Test local Python on Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.9.13'
           enable-cache: false
       - run: rustup toolchain install 1.99.0 --profile minimal
-      - run: node --test osom-service/tests/admin.test.cjs
-      - run: cargo +1.99.0 test --workspace --locked
+      - run: cargo +1.99.0 test --locked -p osom-service --lib
+
+  package:
+    name: Build hosted service
+    needs: [verify, desktop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.0 --profile minimal
+      - run: cargo +1.99.0 test --locked --release -p osom-service --features hosted
+      - run: cargo +1.99.0 build --locked --release -p osom-service --features hosted
+      - name: Smoke test isolated service
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OSOM_STATE_DB="$RUNNER_TEMP/osom/state.db"
+          export OSOM_HOST=127.0.0.1 OSOM_PORT=18198
+          OSOM_ADMIN_TOKEN=$(openssl rand -hex 32)
+          export OSOM_ADMIN_TOKEN
+          target/release/osom-service &
+          service_pid=$!
+          trap 'kill "$service_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 --max-time 5 \
+            http://127.0.0.1:18198/admin -o /dev/null
+          curl -fsS http://127.0.0.1:18198/readyz -o /dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18198/api/endpoints)" = 401
+          kill -0 "$service_pid"
+          sha256sum target/release/osom-service >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: osom-dev-${{ github.sha }}
+          path: target/release/osom-service
+          if-no-files-found: error
+          retention-days: 7

@@ -2,6 +2,7 @@ mod destination;
 pub mod model;
 mod provider;
 mod store;
+#[cfg_attr(any(feature = "hosted", not(windows)), path = "transform_disabled.rs")]
 mod transform;
 mod ui;
 

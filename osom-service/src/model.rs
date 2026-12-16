@@ -625,6 +625,19 @@ mod tests {
         assert!(text.contains("total"));
     }
 
+    #[cfg(any(feature = "hosted", not(windows)))]
+    #[test]
+    fn hosted_rejects_scripts_on_save_and_snapshot_execution() {
+        let script = "def transform(value):\n    return value + 1";
+        let validation = validate_endpoint(&endpoint(Some(script))).unwrap_err();
+        assert!(validation.to_string().contains("amount"));
+        assert!(validation.to_string().contains("disabled"));
+        let error = map_amount(Some(script), r#"{"amount":7}"#).unwrap_err();
+        assert!(error.downcast_ref::<MappingIssue>().is_some());
+        assert!(error.to_string().contains("disabled"));
+    }
+
+    #[cfg(all(windows, not(feature = "hosted")))]
     #[test]
     fn validate_rejects_a_script_without_transform_and_an_oversized_script() {
         let mut ep = endpoint(Some("print(1)\n"));
@@ -633,6 +646,7 @@ mod tests {
         assert!(validate_endpoint(&ep).unwrap_err().to_string().contains("16384"));
     }
 
+    #[cfg(all(windows, not(feature = "hosted")))]
     #[test]
     fn script_changes_each_cell_and_hides_service_env() {
         let script = "import os\ndef transform(value):\n    leaked = [name for name in os.environ if name.startswith('OSOM_') or any(part in name.upper() for part in ('TOKEN', 'SECRET', 'PASSWORD', 'CREDENTIAL'))]\n    return value + 1 if leaked == [] else leaked\n";
@@ -641,6 +655,7 @@ mod tests {
         assert_eq!(rows[1]["total"], 3);
     }
 
+    #[cfg(all(windows, not(feature = "hosted")))]
     #[test]
     fn script_exception_names_the_mapped_field() {
         let err = map_amount(
@@ -656,6 +671,7 @@ mod tests {
         assert!(!text.contains("8675309"));
     }
 
+    #[cfg(all(windows, not(feature = "hosted")))]
     #[test]
     fn script_result_over_65536_bytes_is_a_field_error() {
         let err = map_amount(
@@ -669,6 +685,7 @@ mod tests {
         assert!(!text.contains(&"x".repeat(80)));
     }
 
+    #[cfg(all(windows, not(feature = "hosted")))]
     #[test]
     fn script_timeout_names_the_mapped_field() {
         let err = map_amount(
