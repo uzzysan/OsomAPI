@@ -139,14 +139,17 @@ jobs:
           test -n "$EXPECTED"
           test "$EXPECTED" = "$APPROVED"
       - &edge
-        name: Require anonymous access denial
+        name: Require Authelia redirect without following it
         shell: bash
         run: |
           set -euo pipefail
           for path in '' admin assets/admin.js api/endpoints api/jobs healthz readyz orders; do
-            status=$(curl --silent --show-error --max-time 10 -o /dev/null \
-              -w '%{http_code}' "https://osomapi.uzzy.cloud/$path")
-            [[ $status == 401 || $status == 403 ]] || { echo "Unexpected status $status for $path"; exit 1; }
+            response=$(curl --silent --show-error --max-time 10 -o /dev/null \
+              -w '%{http_code} %{redirect_url}' "https://osomapi.uzzy.cloud/$path")
+            case "$response" in
+              '302 https://auth.uzzy.cloud/'|'302 https://auth.uzzy.cloud/?'*) ;;
+              *) echo "Unexpected gateway response for /$path"; exit 1 ;;
+            esac
           done
       - name: Invoke restricted deployment account without a remote command
         shell: bash

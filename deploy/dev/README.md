@@ -16,9 +16,12 @@ does not indicate a successful deployment. This workflow never merges PR 23.
    skipped. Loopback returned 401 without auth, 400 with a script and the field
    name, 200 with a blank script. In Actions the Linux workspace passed 102 Rust
    and 12 Node tests and Windows passed 8 library tests before Compose integration.
-4. Compose replaces the earlier file-transfer proposal. Only the current
-   [workflow](../../.github/workflows/osom-dev.yml) and [image build](image.sh)
-   apply. No host installer from earlier commits should be installed.
+4. Verified on 3db1ecb. Actions tested Linux (102 workspace tests and 12 Node),
+   Windows (8 library tests) and the release build (15 tests), built the image
+   and ran its container checks. Publication stopped at failed GitGuardian and
+   Codacy checks. No SSH job ran. The earlier file-transfer proposal was replaced
+   by the [Compose workflow](../../.github/workflows/osom-dev.yml) and
+   [image build](image.sh). Never install the superseded scripts.
 5. Remaining gates. Verify the current run, resolve GitGuardian's historical
    admin.js finding and Codacy's review requirement with the owners. Rotate any
    genuine credential. No rule changes or history rewrites. Keep the route closed
@@ -64,9 +67,21 @@ GitHub token. The revision tag is for discovery. Use the immutable
   destinations and environment lookups are trusted features. Keep the gateway
   on the isolated network and verify egress denial independently of Compose.
 - Protect every path including ingestion, status, assets and admin. Require
-  a private access gateway that preserves Authorization for the service and
-  returns 401 or 403 to anonymous callers. Check both IPv4 and IPv6 if present.
-  Do not log request bodies, tokens or SSH output.
+  valid Authelia session and preserve the application Bearer token. The check
+  accepts only a 302 to the HTTPS login root at auth.uzzy.cloud, without following
+  redirects. Before opening, verify a real login and ensure requests that lack a
+  session never reach the app. Check IPv4 and IPv6 if present. Do not log bodies,
+  tokens, SSH output or redirect queries.
+
+## Machine access
+
+Keep the entire public hostname behind Authelia. A machine cannot use the public
+API with just its application token. Until a separately authenticated private
+gateway is provisioned there is no unattended client access. Do not reuse a
+browser session or grant blanket exceptions. The proposed separate mutual TLS gateway
+must verify the client, allow only POST to its configured endpoint names and GET
+of a single job by ID, and preserve the endpoint Bearer token for the service's
+own ownership checks. Deny administration, provider, event, retry and list routes.
 
 ## Verification and rollback
 
