@@ -91,6 +91,8 @@ fn password(d: &Destination) -> Result<String> {
 
 /// Receipt and rows commit together. A resumed job cannot append the same batch twice.
 pub async fn write(ep: &Endpoint, job: &str, rows: &[Value]) -> Result<()> {
+    // Revalidate identifiers and numeric scales even for restored job snapshots.
+    crate::model::validate_endpoint(ep)?;
     match ep.destination.engine {
         Engine::Sqlite => {
             let opts = SqliteConnectOptions::new()
@@ -153,7 +155,7 @@ macro_rules! writer {
             .execute(pool)
             .await?;
             if ep.destination.create_table {
-                sqlx::query(&create_sql(ep)).execute(pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(create_sql(ep))).execute(pool).await?;
             }
             $prepare(pool,ep,rows).await?;
             let mut tx = pool.begin().await?;
@@ -175,7 +177,7 @@ macro_rules! writer {
             }
             let statement = insert_sql(ep);
             for row in rows {
-                let mut q = sqlx::query::<$db>(&statement);
+                let mut q = sqlx::query::<$db>(sqlx::AssertSqlSafe(statement.as_str()));
                 for m in &ep.mappings {
                     let v = &row[&m.column.name];
                     q = match m.column.data_type {

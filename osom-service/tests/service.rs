@@ -196,7 +196,7 @@ async fn remote_database_destinations_store_native_types() {
                 )
                 .await
                 .unwrap();
-            let r = sqlx::query(&format!("SELECT * FROM {table}"))
+            let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM {table}")))
                 .fetch_one(&pool)
                 .await
                 .unwrap();
@@ -228,7 +228,7 @@ async fn remote_database_destinations_store_native_types() {
                 )
                 .await
                 .unwrap();
-            let r = sqlx::query(&format!("SELECT * FROM {table}"))
+            let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM {table}")))
                 .fetch_one(&pool)
                 .await
                 .unwrap();

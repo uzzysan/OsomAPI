@@ -23,6 +23,7 @@ jobs:
       - run: shellcheck deploy/dev/*.sh
       - run: node --test osom-service/tests/admin.test.cjs
       - run: cargo +1.99.0 test --workspace --locked
+      - run: bash deploy/dev/test-databases.sh
 
   desktop:
     name: Test local Python on Windows

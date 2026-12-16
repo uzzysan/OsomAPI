@@ -210,14 +210,17 @@ impl DatabaseWriter {
             let table_cols = if has_id {
                 columns.join(", ")
             } else {
-                format!("_id INTEGER PRIMARY KEY AUTOINCREMENT, {}", columns.join(", "))
+                format!(
+                    "_id INTEGER PRIMARY KEY AUTOINCREMENT, {}",
+                    columns.join(", ")
+                )
             };
             let create_sql = format!(
                 "CREATE TABLE IF NOT EXISTS {} ({})",
                 escape_sql_identifier(&self.table_name),
                 table_cols
             );
-            sqlx::query(&create_sql)
+            sqlx::query(sqlx::AssertSqlSafe(create_sql))
                 .execute(&pool)
                 .await
                 .map_err(|e| WriterError::Database(e.to_string()))?;
@@ -238,7 +241,7 @@ impl DatabaseWriter {
                 placeholders
             );
 
-            let mut query = sqlx::query(&insert_sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql));
             for key in keys {
                 match record.get(key) {
                     Some(serde_json::Value::String(s)) => {
@@ -323,7 +326,7 @@ impl DatabaseWriter {
                 escape_sql_identifier(&self.table_name),
                 table_cols
             );
-            sqlx::query(&create_sql)
+            sqlx::query(sqlx::AssertSqlSafe(create_sql))
                 .execute(&pool)
                 .await
                 .map_err(|e| WriterError::Database(e.to_string()))?;
@@ -347,7 +350,7 @@ impl DatabaseWriter {
                 placeholders
             );
 
-            let mut query = sqlx::query(&insert_sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql));
             for key in keys {
                 match record.get(key) {
                     Some(serde_json::Value::String(s)) => {
@@ -435,7 +438,7 @@ impl DatabaseWriter {
                 escape_mysql_identifier(&self.table_name),
                 table_cols
             );
-            sqlx::query(&create_sql)
+            sqlx::query(sqlx::AssertSqlSafe(create_sql))
                 .execute(&pool)
                 .await
                 .map_err(|e| WriterError::Database(e.to_string()))?;
@@ -456,7 +459,7 @@ impl DatabaseWriter {
                 placeholders
             );
 
-            let mut query = sqlx::query(&insert_sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql));
             for key in keys {
                 match record.get(key) {
                     Some(serde_json::Value::String(s)) => {
@@ -494,6 +497,7 @@ impl DatabaseWriter {
     }
 }
 
+// Dynamic statements quote each identifier for its dialect. Values use bind parameters.
 fn escape_sql_identifier(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -577,7 +581,8 @@ mod tests {
         let db_path = "/tmp/opencode/test_writer.db";
         let _ = tokio::fs::remove_file(db_path).await;
 
-        let writer = DatabaseWriter::new_sqlite(db_path.to_string(), Some("test_table".to_string()));
+        let writer =
+            DatabaseWriter::new_sqlite(db_path.to_string(), Some("test_table".to_string()));
         let mut map1 = serde_json::Map::new();
         map1.insert("title".to_string(), json!("Item 'with' quotes"));
         map1.insert("count".to_string(), json!(42));
@@ -589,7 +594,10 @@ mod tests {
             records: vec![map1],
         };
 
-        writer.write(&data).await.expect("Failed to write to sqlite");
+        writer
+            .write(&data)
+            .await
+            .expect("Failed to write to sqlite");
 
         // Verify with sqlx
         let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path))
