@@ -23,7 +23,10 @@ jobs:
       - run: shellcheck deploy/dev/*.sh
       - run: node --test osom-service/tests/admin.test.cjs
       - run: cargo +1.99.0 test --workspace --locked
-      - run: bash deploy/dev/test-databases.sh
+      # The remote-database regression lives in osom-external-db.yml: it pulls
+      # postgres and mysql from Docker Hub, whose per-IP limits and rejected
+      # anonymous pulls on hosted runners are a registry problem, not a code
+      # problem, and should not stop a pull request.
 
   desktop:
     name: Test local Python on Windows

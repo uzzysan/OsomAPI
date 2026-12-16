@@ -1,0 +1,33 @@
+# Native-type regression against real PostgreSQL and MySQL.
+#
+# This runs nightly instead of on every pull request because it needs Docker Hub
+# images, and hosted runners share addresses that Docker Hub limits or rejects
+# for anonymous pulls. A registry hiccup must not decide whether a pull request
+# is good, but the check still has to happen: a destination regression that only
+# shows up on a real server is exactly the kind of thing a nightly run catches.
+#
+# Run it by hand from the Actions tab when destination or native-type mapping
+# changes; the nightly run keeps it honest in between.
+
+name: External database regression
+
+on:
+  schedule:
+    # 03:15 UTC, an hour when the shared runners are quieter.
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  remote-databases:
+    name: Native types on PostgreSQL and MySQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.0 --profile minimal
+      - run: bash deploy/dev/test-databases.sh
