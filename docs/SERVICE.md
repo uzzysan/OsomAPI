@@ -1,8 +1,8 @@
 # Endpoint mapping service
 
-This is the implementation of the revised requirements agreed on 2026-10-05.
-It supersedes the always-use-an-LLM flow in DESIGN.md. The existing CLI remains
-available; the new service is a separate Rust binary, `osom-service`.
+Run `osom-service` as a separate binary. Its admin console, database and routes
+are independent of the existing `osom-api` CLI and embedded HTTP server.
+Choose different ports if running both.
 
 ## Start
 
@@ -30,7 +30,14 @@ environment / `.env` at startup; restart after rotating them. `.env` is ignored 
 
 ## Configure an endpoint
 
-In **Endpoints → Add endpoint**, set:
+Search for a route to edit it, or use **Add endpoint** for a new one.
+The editor checks names, repeated sources, column collisions and format settings.
+Select a message in the error summary to focus the affected control. The server
+performs final validation, including a date round trip. An empty column means
+**Validation only**. Entering a new column copies the source type, format and
+requirement once. Adjust the output independently before saving.
+
+Configure the following settings.
 
 - **Name**: creates `POST /<name>` immediately. Letters, digits and underscores;
   first character must be a letter or underscore. Built-in names are reserved.
@@ -129,7 +136,13 @@ Invoke-RestMethod -Uri ("http://127.0.0.1:8080" + $job.status_url) -Headers $hea
 
 **Attempt history** shows the latest 200 jobs and events, success/failure, direct
 versus LLM routing, row counts and safe error messages. Failed retained jobs have
-a Retry button. Results themselves are delivered only to the destination database.
+a **Retry original** button. Retries reuse the accepted configuration. Submit a
+fresh request for new settings. **History** in the endpoint editor filters jobs
+by name. The state filter applies to requests only. **Review mapping** opens
+the current version. When the related failure event is still in the latest 200,
+the console can show a configured field or column and its expected type for a
+direct conversion failure. No submitted values are included in this diagnostic.
+Results themselves are delivered only to the destination database.
 `GET /api/jobs/<id>` permits the accepting caller or admin. Configuration, full
 history and retries require the admin token.
 
@@ -146,6 +159,7 @@ and credential values are excluded from API job status and operational logs.
 ## Verification
 
 ```text
+node --test osom-service/tests/admin.test.cjs
 cargo test --workspace
 cargo clippy -p osom-service --all-targets -- -D warnings
 cargo fmt -p osom-service --check
