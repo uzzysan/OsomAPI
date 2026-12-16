@@ -24,9 +24,7 @@ endpoint. An endpoint named `invoices` receives data at `POST /invoices`.
 - Credentials remain in environment variables / `.env`.
 
 See **[Service guide](docs/SERVICE.md)** for setup, authentication, provider settings,
-database requirements, request examples, tests and current limits. This implements
-the revised October 2026 requirements; [DESIGN.md](docs/DESIGN.md) records the earlier
-broader proposal.
+database requirements, request examples, tests and current limits.
 
 ## Legacy CLI reference
 

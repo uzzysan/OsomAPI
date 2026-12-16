@@ -704,3 +704,40 @@ async fn configuration_guards_body_limit_and_ui_are_available() {
     )
     .is_err());
 }
+
+#[tokio::test]
+async fn mapping_labels_stay_in_admin_events_and_values_stay_private() {
+    let service = TestApp::new().await;
+    service.save(&service.endpoint()).await;
+    let submitted = service
+        .submit(
+            r#"{"customer":"PRIVATE","day":"PRIVATE","amount":"12.30"}"#,
+            "application/json",
+            None,
+        )
+        .await;
+    let job = service.run(&submitted).await;
+    assert_eq!(job["state"], "failed");
+    assert!(!job.to_string().contains("PRIVATE"));
+    assert!(!job.to_string().contains("day"));
+    let events: Vec<Value> = service
+        .client
+        .get(format!("{}/api/events", service.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let failure = events
+        .iter()
+        .find(|event| event["action"] == "failed")
+        .unwrap();
+    assert_eq!(failure["job_id"], submitted["job_id"]);
+    assert!(failure["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Inbound field \"day\""));
+    assert!(!failure.to_string().contains("PRIVATE"));
+}

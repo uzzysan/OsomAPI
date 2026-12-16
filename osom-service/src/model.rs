@@ -392,6 +392,27 @@ pub fn records(value: Value) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
+// Only configured labels and a fixed reason may reach the admin activity log.
+#[derive(Debug)]
+pub(crate) struct MappingIssue(String);
+
+impl std::fmt::Display for MappingIssue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+fn map_value(value: &Value, field: &Field, coerce: bool, side: &str) -> Result<Value> {
+    typed(value, field, coerce).with_context(|| {
+        let reason = if value.is_null() {
+            "required value is missing or null".to_string()
+        } else {
+            format!("expected {:?} with the configured format", field.data_type)
+        };
+        MappingIssue(format!("{side} {:?}: {reason}", field.name))
+    })
+}
+
 pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value>> {
     let mime = content_type.split(';').next().unwrap_or("").trim();
     let generic = ["", "application/octet-stream"].contains(&mime);
@@ -443,10 +464,11 @@ pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value
             for f in &ep.fields {
                 normalized.insert(
                     f.name.clone(),
-                    typed(
+                    map_value(
                         obj.get(&f.name).unwrap_or(&Value::Null),
                         f,
                         ep.input_format == "csv",
+                        "Inbound field",
                     )?,
                 );
             }
@@ -473,7 +495,10 @@ pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value
                         );
                     }
                 }
-                mapped.insert(m.column.name.clone(), typed(&v, &m.column, true)?);
+                mapped.insert(
+                    m.column.name.clone(),
+                    map_value(&v, &m.column, true, "Destination column")?,
+                );
             }
             Ok(Value::Object(mapped))
         })

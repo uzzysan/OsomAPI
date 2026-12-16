@@ -512,7 +512,11 @@ pub async fn process_next(app: &App) -> anyhow::Result<bool> {
             )
             .bind(&id)
             .bind(&endpoint)
-            .bind(&detail)
+            .bind(
+                e.downcast_ref::<model::MappingIssue>()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| detail.clone()),
+            )
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -549,9 +553,12 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
                     .bind(id)
                     .execute(&app.db)
                     .await?;
-                let p: Provider = serde_json::from_str(&p.context(
-                    "Input does not match the inbound schema and no LLM fallback is configured",
-                )?)?;
+                let Some(provider_snapshot) = p else {
+                    return Err(validation.context(
+                        "Input does not match the inbound schema and no LLM fallback is configured",
+                    ));
+                };
+                let p: Provider = serde_json::from_str(&provider_snapshot)?;
                 ensure!(
                     raw.len() <= 256 * 1024,
                     "Input exceeds the 256 KiB LLM fallback limit"
