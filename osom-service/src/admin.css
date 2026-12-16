@@ -1,7 +1,10 @@
+/* Base typography and keyboard navigation */
 * {
   box-sizing: border-box;
 }
 :root {
+  --focus: #1770bf;
+  --control-border: #aebfc6;
   --ink: #172e3b;
   --muted: #526773;
   --line: #d3dfe2;
@@ -28,8 +31,9 @@ p {
 }
 :focus-visible,
 .errors:focus {
-  outline: 3px solid #1770bf;
+  outline: 3px solid var(--focus);
   outline-offset: 3px;
+  scroll-margin-block: 4rem;
 }
 .sr {
   position: absolute;
@@ -84,6 +88,8 @@ time,
 .mapping input:not([type='checkbox']) {
   font-family: Consolas, monospace;
 }
+
+/* Shared form controls */
 button,
 input,
 textarea,
@@ -91,7 +97,7 @@ select {
   font: inherit;
   color: inherit;
   min-width: 0;
-  border: 1px solid #aebfc6;
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: white;
   padding: 0.5rem 0.65rem;
@@ -138,6 +144,8 @@ button:hover {
 .failed {
   background: #fff0ec;
 }
+
+/* Navigation and endpoint list */
 header,
 nav,
 .heading,
@@ -269,7 +277,7 @@ aside .heading {
   color: #00614f;
 }
 .active:before,
-.inactive:before {
+.inactive::before {
   content: '';
   display: inline-block;
   width: 7px;
@@ -281,6 +289,8 @@ aside .heading {
 .inactive {
   color: #5d6871;
 }
+
+/* Editor and settings */
 .heading {
   justify-content: space-between;
 }
@@ -389,6 +399,8 @@ input[type='checkbox'] {
 .check + .check {
   margin-left: 0.5rem;
 }
+
+/* Source and destination pairs */
 .mapping {
   display: grid;
   grid-template-columns: 1fr 1fr 36px;
@@ -421,7 +433,7 @@ input[type='checkbox'] {
   display: block;
   margin: 16px auto 0;
 }
-.side + .side:before {
+.side + .side::before {
   content: '→';
   position: absolute;
   left: -1.45rem;
@@ -443,6 +455,8 @@ input[type='checkbox'] {
 summary {
   font-size: 1rem;
 }
+
+/* Request history */
 .filters {
   align-items: flex-end;
   margin-bottom: 1.5rem;
@@ -478,7 +492,11 @@ summary {
   padding: 0.8rem 0;
   border-bottom: 1px solid var(--line);
 }
+
+/* Validation summary and field diagnostics */
 .link {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: block;
   text-decoration: underline;
   text-align: left;
@@ -497,6 +515,8 @@ summary {
   display: block;
   margin-top: 0.25rem;
 }
+
+/* Stack controls before text is clipped */
 @media (max-width: 1250px) {
   .side {
     grid-template-columns: minmax(95px, 1fr) 110px;
@@ -592,7 +612,7 @@ summary {
     padding-top: 0.8rem;
     border-top: 1px dashed #b6cccb;
   }
-  .side + .side:before {
+  .side + .side::before {
     display: none;
   }
   .actions {

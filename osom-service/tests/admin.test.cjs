@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { collectMappings, mappingRows } = require('../src/admin.js');
+const { collectMappings, mappingRows, connectionDefaults, diagnosticField } = require('../src/admin.js');
 
 const amount = { name: 'Amount EUR', data_type: 'decimal', format: '2', required: true };
 const memo = { name: 'reference', data_type: 'string', format: '', required: false };
@@ -57,4 +57,56 @@ test('matches server byte and column limits without rejecting Unicode keys', () 
   );
   rows[0].field.name += 'ł';
   assert.equal(collectMappings(rows).errors[0].key, 'source');
+});
+
+test('prototype names are ordinary field labels but never types or provider settings', () => {
+  for (const name of ['__proto__', 'constructor', 'prototype', 'toString', 'hasOwnProperty']) {
+    const field = { ...memo, name };
+    const target = { ...total, name };
+    const result = collectMappings([{ field, target }]);
+    assert.deepEqual(result, { fields: [field], mappings: [{ source: name, ...target }], errors: [] });
+    const invalid = collectMappings([
+      { field: { ...field, data_type: name }, target: { ...target, data_type: name } },
+    ]);
+    assert.deepEqual(
+      invalid.errors.map((error) => error.key),
+      ['input_type', 'output_type'],
+    );
+    assert.equal(connectionDefaults(name), null);
+  }
+  assert.equal(connectionDefaults('ollama').api_key_env, '');
+});
+
+test('target metadata cannot override the source or introduce prototype properties', () => {
+  const extra = JSON.parse('{"__proto__":{"unexpected":true},"constructor":"extra","source":"wrong"}');
+  const result = collectMappings([{ field: { ...memo, ...extra }, target: { ...total, ...extra } }]);
+  assert.deepEqual(result.fields, [memo]);
+  assert.deepEqual(result.mappings, [{ source: memo.name, ...total }]);
+  assert.equal(Object.prototype.unexpected, undefined);
+});
+
+test('repeated inputs agree on every part of the validation rule', () => {
+  for (const change of [{ format: '4' }, { required: false }, { data_type: 'string' }]) {
+    const rows = mappingRows(config);
+    rows[1].field = { ...amount, ...change };
+    assert.deepEqual(
+      collectMappings(rows).errors.map((error) => error.key),
+      ['source'],
+    );
+  }
+});
+
+test('history matches only configured names and distinguishes the two sides', () => {
+  const rows = mappingRows(config);
+  assert.deepEqual(diagnosticField('Inbound field "reference": required value is missing or null', rows), {
+    index: 2,
+    key: 'source',
+  });
+  assert.deepEqual(
+    diagnosticField('Destination column "original": expected Decimal with the configured format', rows),
+    { index: 1, key: 'column' },
+  );
+  assert.equal(diagnosticField('Inbound field "removed": expected String', rows), null);
+  assert.equal(diagnosticField('Connection failed', rows), null);
+  assert.equal(diagnosticField(undefined, rows), null);
 });

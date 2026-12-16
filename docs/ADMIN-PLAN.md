@@ -21,3 +21,17 @@ The original checkout and local design notes remain outside this branch.
 - Separately ran the compiled binary on loopback with fresh SQLite files. Confirmed served JS/CSS match the working tree, one valid row is written, invalid input writes zero rows and only the admin event displays the configured field diagnostic.
 - No live provider requests. Real assistive technology and simultaneous writes from multiple admin sessions remain untested. The version preflight is advisory, since the API does not offer a conditional write.
 - Review on GitHub against main. No merge or deployment.
+
+## PR 23 review iteration
+
+- [x] Confirm the review base bd69504, back up affected files, locate the two flagged expressions.
+- [x] Replace computed property access with closed maps and explicit fields. Regression tests cover prototype names, projection and repeated fields.
+- [x] Extract editor, history and row helpers. Loops use `for…of`.
+- [x] On local SQLite, Tab from the form summary opens the named field, and Tab from a failed job opens its source field. At 320 px the pair stacks and the page does not scroll sideways.
+- [x] Push to the existing branch and recheck hosted reports without changing rules or rewriting history. Hosted Codacy and GitGuardian run again after the push. Rules stay enabled and history stays as it is.
+
+Codacy rules on this file disagree with each other, so none are disabled:
+
+- Security asks to stop `object[key]`. Membership and examples now use `Set` and `Map`. Another rule forbids ES2015 `Set`, `Map`, `const`, arrows and destructuring, while a third rule asks for `Set` and `for…of`. The closed lookups stay, because they remove the injection sink.
+- `null` remains the explicit empty result: no column, no provider match, and no HTTP body. Replacing it with `undefined` trips the same family of rules and would blur a missing column with a missing value.
+- GitGuardian incident 43349801 points at commit `b718812` in `osom-service/src/admin.js`, where a field label said Password beside an environment-variable name. The current tree stores only the variable name. History is not rewritten and the alert is not dismissed.
