@@ -6,7 +6,7 @@ const reserved = new Set(['admin', 'api', 'healthz', 'readyz', 'assets', 'favico
 const formats = new Map([
   ['date', '%Y-%m-%d'],
   ['datetime', '%Y-%m-%d %H:%M:%S'],
-  ['decimal', '0–18'],
+  ['decimal', '0–18']
 ]);
 const types = new Set(['string', 'integer', 'decimal', 'boolean', 'date', 'datetime', 'json']);
 const providerDefaults = new Map([
@@ -14,7 +14,7 @@ const providerDefaults = new Map([
   ['anthropic', ['https://api.anthropic.com/v1', 'ANTHROPIC_API_KEY']],
   ['gemini', ['https://generativelanguage.googleapis.com/v1beta', 'GEMINI_API_KEY']],
   ['ollama', ['http://127.0.0.1:11434', '']],
-  ['openai_compatible', ['http://127.0.0.1:1234/v1', '']],
+  ['openai_compatible', ['http://127.0.0.1:1234/v1', '']]
 ]);
 
 /** @typedef {{name:string, data_type:string, format:string, required:boolean}} Field */
