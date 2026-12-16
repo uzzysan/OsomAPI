@@ -77,8 +77,8 @@ jobs:
       image: ${{ steps.push.outputs.image }}
     steps:
       # Quality findings from external providers do not gate the development
-      # host. It stays blocked on the pull request's own tested, built code, and
-      # on GitGuardian whenever that check actually reports.
+      # host. It stays blocked on the pull request's own tested, built code and
+      # on a successful GitGuardian verdict for the exact commit being shipped.
       - &verify
         name: Require PR head and successful provider checks
         env:
@@ -92,9 +92,31 @@ jobs:
             .head.repo.full_name == "uzzysan/OsomAPI" and
             .head.ref == "feat/admin-console" and .base.ref == "main"'
           # GitHub's own checks are mandatory: a missing test or build run means
-          # nothing verified. A third-party provider check (GitGuardian) is
-          # mandatory when it reports and ignored when it does not, so an app
-          # that is not installed for the repository cannot hold the deploy.
+          # nothing verified. GitGuardian is mandatory as well. Its report can
+          # arrive after the GitHub checks finish, so an absent check is waited
+          # for, and then it is required to pass for this commit. A missing
+          # verdict is a missing security answer, not a disabled integration.
+          guard="GitGuardian Security Checks"
+          verdict=absent
+          for attempt in $(seq 1 60); do
+            verdict=$(gh api "$api/commits/$GITHUB_SHA/check-runs?per_page=100" |
+              jq -r --arg name "$guard" '
+                [.check_runs[] | select(.app.id == 46505 and .name == $name)] |
+                if length == 0 then "absent"
+                elif any(.[]; .status != "completed") then "running"
+                elif any(.[]; .conclusion != "success") then "failed"
+                else "success" end')
+            case "$verdict" in
+              success | failed) break ;;
+              *) sleep 10 ;;
+            esac
+          done
+          case "$verdict" in
+            success) ;;
+            absent) echo "The $guard check has not reported for $GITHUB_SHA"; exit 1 ;;
+            running) echo "The $guard check is still running for $GITHUB_SHA"; exit 1 ;;
+            *) echo "The $guard check did not pass for $GITHUB_SHA"; exit 1 ;;
+          esac
           gh api "$api/commits/$GITHUB_SHA/check-runs?per_page=100" |
             jq -e --arg sha "$GITHUB_SHA" '
               def passes($runs):
@@ -103,11 +125,8 @@ jobs:
               def runs($app; $name):
                 [.check_runs[] | select(.app.id == $app and .name == $name)];
               def green($app; $name): passes(runs($app; $name));
-              def green_if_present($app; $name):
-                runs($app; $name) as $runs |
-                ($runs | length) == 0 or passes($runs);
               .total_count == (.check_runs | length) and
-              green_if_present(46505; "GitGuardian Security Checks") and
+              green(46505; "GitGuardian Security Checks") and
               green(15368; "Test workspace and admin") and
               green(15368; "Test local Python on Windows") and
               green(15368; "Build hosted service")'
