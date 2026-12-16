@@ -1,0 +1,507 @@
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{NaiveDate, NaiveDateTime};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{collections::HashSet, fmt::Write, str::FromStr};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DataType {
+    String,
+    Integer,
+    Decimal,
+    Boolean,
+    Date,
+    Datetime,
+    Json,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    pub name: String,
+    pub data_type: DataType,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default = "yes")]
+    pub required: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mapping {
+    pub source: String,
+    #[serde(flatten)]
+    pub column: Field,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    Sqlite,
+    Postgres,
+    Mysql,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Destination {
+    pub engine: Engine,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    pub database: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password_env: String,
+    pub table: String,
+    #[serde(default)]
+    pub create_table: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "json_format")]
+    pub input_format: String,
+    #[serde(default)]
+    pub allow_extra_fields: bool,
+    pub fields: Vec<Field>,
+    pub mappings: Vec<Mapping>,
+    pub destination: Destination,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub archive_raw: bool,
+    #[serde(default = "raw_path")]
+    pub raw_database: String,
+    #[serde(default)]
+    pub token_env: String,
+}
+fn json_format() -> String {
+    "json".into()
+}
+fn raw_path() -> String {
+    "data/raw.db".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key_env: String,
+}
+
+pub fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+}
+pub fn env_name(name: &str) -> bool {
+    identifier(name)
+}
+pub fn validate_provider(p: &Provider) -> Result<()> {
+    ensure!(identifier(&p.name), "Provider name must be an identifier");
+    ensure!(
+        [
+            "openai",
+            "openai_compatible",
+            "anthropic",
+            "ollama",
+            "gemini"
+        ]
+        .contains(&p.kind.as_str()),
+        "Unknown provider kind"
+    );
+    let url = reqwest::Url::parse(&p.base_url).context("Invalid provider URL")?;
+    ensure!(
+        ["http", "https"].contains(&url.scheme()) && url.host_str().is_some(),
+        "Provider requires an HTTP(S) URL"
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Provider URL must not contain credentials, query or fragment"
+    );
+    ensure!(!p.model.trim().is_empty(), "Model is required");
+    ensure!(
+        p.api_key_env.is_empty() || env_name(&p.api_key_env),
+        "Invalid API key environment reference"
+    );
+    ensure!(
+        ["ollama", "openai_compatible"].contains(&p.kind.as_str()) || !p.api_key_env.is_empty(),
+        "Cloud providers require an API key environment reference"
+    );
+    Ok(())
+}
+
+pub fn validate_endpoint(ep: &Endpoint) -> Result<()> {
+    ensure!(
+        identifier(&ep.name)
+            && !["admin", "api", "healthz", "readyz", "assets", "favicon", "metrics"]
+                .contains(&ep.name.as_str()),
+        "Invalid or reserved endpoint name"
+    );
+    ensure!(
+        ["json", "csv"].contains(&ep.input_format.as_str()),
+        "Input format must be json or csv"
+    );
+    ensure!(
+        !ep.fields.is_empty() && ep.fields.len() <= 128,
+        "Specify 1–128 inbound fields"
+    );
+    ensure!(
+        !ep.mappings.is_empty() && ep.mappings.len() <= 128,
+        "Specify 1–128 destination columns"
+    );
+    ensure!(
+        ep.token_env.is_empty() || env_name(&ep.token_env),
+        "Invalid caller token environment reference"
+    );
+    let mut fields = HashSet::new();
+    for f in &ep.fields {
+        validate_field(f)?;
+        ensure!(
+            fields.insert(&f.name),
+            "Duplicate inbound field: {}",
+            f.name
+        );
+    }
+    let mut columns = HashSet::new();
+    for m in &ep.mappings {
+        validate_field(&m.column)?;
+        ensure!(
+            identifier(&m.column.name),
+            "Column names must be SQL identifiers"
+        );
+        ensure!(
+            fields.contains(&m.source),
+            "Unknown source field: {}",
+            m.source
+        );
+        ensure!(
+            columns.insert(&m.column.name),
+            "Duplicate destination column"
+        );
+    }
+    ensure!(
+        identifier(&ep.destination.table) && !ep.destination.table.starts_with("_osom"),
+        "Invalid or reserved table name"
+    );
+    ensure!(
+        !ep.destination.database.trim().is_empty(),
+        "Database name or SQLite path is required"
+    );
+    ensure!(
+        !ep.archive_raw || !ep.raw_database.trim().is_empty(),
+        "Raw archive database path is required"
+    );
+    if ep.destination.engine != Engine::Sqlite {
+        ensure!(
+            !ep.destination.host.trim().is_empty() && !ep.destination.username.is_empty(),
+            "Database host and username are required"
+        );
+        ensure!(
+            ep.destination.password_env.is_empty() || env_name(&ep.destination.password_env),
+            "Invalid password environment reference"
+        );
+    }
+    if let Some(p) = &ep.provider {
+        ensure!(identifier(p), "Invalid provider reference");
+    }
+    Ok(())
+}
+fn validate_field(f: &Field) -> Result<()> {
+    ensure!(
+        !f.name.trim().is_empty() && f.name.len() <= 128,
+        "Field name is required (max 128 characters)"
+    );
+    match f.data_type {
+        DataType::Date | DataType::Datetime => {
+            ensure!(
+                !f.format.is_empty(),
+                "Date fields need a strftime format, e.g. %Y-%m-%d"
+            );
+            ensure!(
+                !chrono::format::StrftimeItems::new(&f.format)
+                    .any(|v| matches!(v, chrono::format::Item::Error)),
+                "Invalid date format"
+            );
+            let sample = NaiveDate::from_ymd_opt(2001, 11, 23).unwrap();
+            let mut rendered = String::new();
+            if f.data_type == DataType::Date {
+                write!(&mut rendered, "{}", sample.format(&f.format)).map_err(|_| {
+                    anyhow::anyhow!("Date format requires unsupported time or timezone fields")
+                })?;
+                ensure!(
+                    NaiveDate::parse_from_str(&rendered, &f.format).ok() == Some(sample),
+                    "Date format must preserve a complete date"
+                );
+            } else {
+                let sample = sample.and_hms_opt(14, 35, 0).unwrap();
+                write!(&mut rendered, "{}", sample.format(&f.format)).map_err(|_| {
+                    anyhow::anyhow!("Datetime format must not contain timezone directives")
+                })?;
+                ensure!(
+                    NaiveDateTime::parse_from_str(&rendered, &f.format).ok() == Some(sample),
+                    "Datetime format must preserve date, hour and minute"
+                );
+            }
+        }
+        DataType::Decimal if !f.format.is_empty() => {
+            let scale: u32 = f
+                .format
+                .parse()
+                .context("Decimal format must be a scale from 0 to 18")?;
+            ensure!(scale <= 18, "Decimal scale cannot exceed 18");
+        }
+        _ => ensure!(
+            f.format.is_empty(),
+            "Only date, datetime and decimal fields have format settings"
+        ),
+    }
+    Ok(())
+}
+
+/// Canonical typed values are strings only for decimals/dates; conversions never silently truncate.
+pub fn typed(value: &Value, field: &Field, coerce: bool) -> Result<Value> {
+    if value.is_null() {
+        ensure!(
+            !field.required,
+            "Required field {} is missing or null",
+            field.name
+        );
+        return Ok(Value::Null);
+    }
+    let text = value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    let bad = || anyhow::anyhow!("Field {} does not match {:?}", field.name, field.data_type);
+    Ok(match field.data_type {
+        DataType::String => {
+            ensure!(
+                value.is_string() || (coerce && !value.is_array() && !value.is_object()),
+                "Field {} must be text",
+                field.name
+            );
+            Value::String(text)
+        }
+        DataType::Integer => {
+            if let Some(v) = value.as_i64() {
+                Value::from(v)
+            } else if coerce {
+                Value::from(text.parse::<i64>().map_err(|_| bad())?)
+            } else {
+                return Err(bad());
+            }
+        }
+        DataType::Boolean => {
+            if let Some(v) = value.as_bool() {
+                Value::from(v)
+            } else if coerce {
+                Value::from(text.parse::<bool>().map_err(|_| bad())?)
+            } else {
+                return Err(bad());
+            }
+        }
+        DataType::Decimal => {
+            ensure!(
+                value.is_number() || value.is_string(),
+                "Field {} must be decimal",
+                field.name
+            );
+            let mut d = Decimal::from_str(&text).map_err(|_| bad())?;
+            if !field.format.is_empty() {
+                let scale: u32 = field.format.parse()?;
+                ensure!(
+                    d.round_dp(scale) == d,
+                    "Field {} exceeds decimal scale {}",
+                    field.name,
+                    scale
+                );
+                d.rescale(scale);
+                ensure!(
+                    d.scale() == scale,
+                    "Field {} cannot represent the requested decimal scale exactly",
+                    field.name
+                );
+            }
+            Value::String(d.to_string())
+        }
+        DataType::Date => {
+            let date = NaiveDate::parse_from_str(&text, &field.format).map_err(|_| bad())?;
+            let formatted = date.format(&field.format).to_string();
+            ensure!(
+                formatted == text,
+                "Field {} must match the date format exactly",
+                field.name
+            );
+            Value::String(formatted)
+        }
+        DataType::Datetime => {
+            let dt = NaiveDateTime::parse_from_str(&text, &field.format).map_err(|_| bad())?;
+            let formatted = dt.format(&field.format).to_string();
+            ensure!(
+                formatted == text,
+                "Field {} must match the datetime format exactly",
+                field.name
+            );
+            Value::String(formatted)
+        }
+        DataType::Json => value.clone(),
+    })
+}
+
+pub fn records(value: Value) -> Result<Vec<Value>> {
+    let rows = if value.is_object() {
+        vec![value]
+    } else if let Value::Array(v) = value {
+        v
+    } else {
+        bail!("Expected an object or array of objects");
+    };
+    ensure!(
+        !rows.is_empty() && rows.len() <= 10_000,
+        "Expected 1–10000 records"
+    );
+    ensure!(
+        rows.iter().all(Value::is_object),
+        "Every record must be an object"
+    );
+    Ok(rows)
+}
+
+pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value>> {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    let generic = ["", "application/octet-stream"].contains(&mime);
+    let rows = match ep.input_format.as_str() {
+        "json" => {
+            ensure!(
+                generic || mime == "application/json" || mime.ends_with("+json"),
+                "Content-Type does not match JSON input"
+            );
+            records(serde_json::from_slice(raw).context("Input is not valid JSON")?)?
+        }
+        "csv" => {
+            ensure!(
+                generic || mime == "text/csv",
+                "Content-Type does not match CSV input"
+            );
+            let mut reader = csv::Reader::from_reader(raw);
+            let headers = reader.headers()?.clone();
+            let unique: HashSet<_> = headers.iter().collect();
+            ensure!(unique.len() == headers.len(), "Duplicate CSV headers");
+            let mut rows = Vec::new();
+            for row in reader.records() {
+                let row = row?;
+                rows.push(Value::Object(
+                    headers
+                        .iter()
+                        .zip(row.iter())
+                        .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
+                        .collect(),
+                ));
+                ensure!(rows.len() <= 10_000, "Too many CSV records");
+            }
+            ensure!(!rows.is_empty(), "No CSV records");
+            rows
+        }
+        _ => bail!("Unsupported input format"),
+    };
+    rows.into_iter()
+        .map(|row| {
+            let obj = row.as_object().context("Expected record")?;
+            if !ep.allow_extra_fields {
+                ensure!(
+                    obj.keys()
+                        .all(|key| ep.fields.iter().any(|f| &f.name == key)),
+                    "Unexpected inbound fields"
+                );
+            }
+            let mut normalized = Map::new();
+            for f in &ep.fields {
+                normalized.insert(
+                    f.name.clone(),
+                    typed(
+                        obj.get(&f.name).unwrap_or(&Value::Null),
+                        f,
+                        ep.input_format == "csv",
+                    )?,
+                );
+            }
+            let mut mapped = Map::new();
+            for m in &ep.mappings {
+                let source = ep
+                    .fields
+                    .iter()
+                    .find(|f| f.name == m.source)
+                    .context("Missing source field")?;
+                let mut v = normalized[&m.source].clone();
+                if !v.is_null() && source.data_type == m.column.data_type {
+                    if source.data_type == DataType::Date {
+                        v = Value::String(
+                            NaiveDate::parse_from_str(v.as_str().unwrap(), &source.format)?
+                                .format(&m.column.format)
+                                .to_string(),
+                        );
+                    } else if source.data_type == DataType::Datetime {
+                        v = Value::String(
+                            NaiveDateTime::parse_from_str(v.as_str().unwrap(), &source.format)?
+                                .format(&m.column.format)
+                                .to_string(),
+                        );
+                    }
+                }
+                mapped.insert(m.column.name.clone(), typed(&v, &m.column, true)?);
+            }
+            Ok(Value::Object(mapped))
+        })
+        .collect()
+}
+
+pub fn validate_output(ep: &Endpoint, value: Value) -> Result<Vec<Value>> {
+    records(value)?
+        .into_iter()
+        .map(|row| {
+            let obj = row.as_object().context("Expected output object")?;
+            ensure!(
+                obj.keys()
+                    .all(|k| ep.mappings.iter().any(|m| &m.column.name == k)),
+                "Unexpected output column"
+            );
+            let mut out = Map::new();
+            for m in &ep.mappings {
+                out.insert(
+                    m.column.name.clone(),
+                    typed(
+                        obj.get(&m.column.name).unwrap_or(&Value::Null),
+                        &m.column,
+                        false,
+                    )?,
+                );
+            }
+            Ok(Value::Object(out))
+        })
+        .collect()
+}

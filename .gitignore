@@ -5,3 +5,9 @@ Cargo.lock
 *.json
 *.xml
 *.log
+.env
+.env.*
+!.env.example
+/data/
+*.db-shm
+*.db-wal

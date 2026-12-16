@@ -6,6 +6,7 @@ members = [
     "osom-llm",
     "osom-schema",
     "osom-writer",
+    "osom-service",
 ]
 resolver = "2"
 
