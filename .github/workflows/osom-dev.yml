@@ -6,10 +6,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: osom-dev-${{ github.ref }}
-  cancel-in-progress: false
-
+# Runs are not serialised as a whole: a deployment waiting for approval would
+# otherwise hold the group and keep every later test and build from starting.
+# Only deployments are queued, in the deploy job below.
 jobs:
   verify:
     name: Test workspace and admin
@@ -157,6 +156,9 @@ jobs:
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    concurrency:
+      group: osom-dev-deploy-${{ github.ref }}
+      cancel-in-progress: false
     environment: osomapi-dev
     permissions:
       contents: read
