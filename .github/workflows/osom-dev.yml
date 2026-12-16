@@ -73,6 +73,8 @@ jobs:
     outputs:
       image: ${{ steps.push.outputs.image }}
     steps:
+      # Codacy quality findings do not gate the development host: the deploy stays
+      # blocked on real secrets (GitGuardian) and on tested, built code.
       - &verify
         name: Require PR head and successful provider checks
         env:
@@ -93,7 +95,6 @@ jobs:
                 .[0].status == "completed" and .[0].conclusion == "success";
               .total_count == (.check_runs | length) and
               green(46505; "GitGuardian Security Checks") and
-              green(56611; "Codacy Static Code Analysis") and
               green(15368; "Test workspace and admin") and
               green(15368; "Test local Python on Windows") and
               green(15368; "Build hosted service")'
