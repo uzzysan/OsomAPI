@@ -8,7 +8,7 @@ permissions:
 
 concurrency:
   group: osom-dev-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -20,7 +20,6 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.99.0 --profile minimal
-      - run: python3 -I -B -m unittest discover -s deploy/dev
       - run: shellcheck deploy/dev/*.sh
       - run: node --test osom-service/tests/admin.test.cjs
       - run: cargo +1.99.0 test --workspace --locked
@@ -52,26 +51,120 @@ jobs:
       - run: rustup toolchain install 1.99.0 --profile minimal
       - run: cargo +1.99.0 test --locked --release -p osom-service --features hosted
       - run: cargo +1.99.0 build --locked --release -p osom-service --features hosted
-      - name: Smoke test isolated service
-        shell: bash
-        run: |
-          set -euo pipefail
-          export OSOM_STATE_DB="$RUNNER_TEMP/osom/state.db"
-          export OSOM_HOST=127.0.0.1 OSOM_PORT=18198
-          OSOM_ADMIN_TOKEN=$(openssl rand -hex 32)
-          export OSOM_ADMIN_TOKEN
-          target/release/osom-service &
-          service_pid=$!
-          trap 'kill "$service_pid" 2>/dev/null || true' EXIT
-          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 --max-time 5 \
-            http://127.0.0.1:18198/admin -o /dev/null
-          curl -fsS http://127.0.0.1:18198/readyz -o /dev/null
-          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18198/api/endpoints)" = 401
-          kill -0 "$service_pid"
-          sha256sum target/release/osom-service >> "$GITHUB_STEP_SUMMARY"
+      - run: bash deploy/dev/image.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: osom-dev-${{ github.sha }}
-          path: target/release/osom-service
+          path: ${{ runner.temp }}/osom-image.tar
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+      pull-requests: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - &verify
+        name: Require PR head and successful provider checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/pulls/23" | jq -e --arg sha "$GITHUB_SHA" '
+            .state == "open" and (.draft == false) and .head.sha == $sha and
+            .head.repo.full_name == "uzzysan/OsomAPI" and
+            .head.ref == "feat/admin-console" and .base.ref == "main"'
+          gh api "$api/commits/$GITHUB_SHA/check-runs?per_page=100" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              def green($id; $name):
+                [.check_runs[] | select(.app.id == $id and .name == $name)] |
+                length == 1 and .[0].head_sha == $sha and
+                .[0].status == "completed" and .[0].conclusion == "success";
+              .total_count == (.check_runs | length) and
+              green(46505; "GitGuardian Security Checks") and
+              green(56611; "Codacy Static Code Analysis") and
+              green(15368; "Test workspace and admin") and
+              green(15368; "Test local Python on Windows") and
+              green(15368; "Build hosted service")'
+          gh api "$api/commits/$GITHUB_SHA/status" |
+            jq -e '.total_count == 0 or .state == "success"'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: osom-dev-${{ github.sha }}
+          digest-mismatch: error
+      - name: Publish tested image and record immutable reference
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/uzzysan/osomapi-dev:$GITHUB_SHA"
+          docker load -i osom-image.tar
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker push "$image"
+          ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          [[ $ref =~ ^ghcr\.io/uzzysan/osomapi-dev@sha256:[0-9a-f]{64}$ ]]
+          echo "image=$ref" >> "$GITHUB_OUTPUT"
+          echo "Pin in Compose before approving: $ref" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: osomapi-dev
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+      pull-requests: read
+    steps:
+      - *verify
+      - name: Confirm operator-approved Compose reference
+        env:
+          APPROVED: ${{ vars.OSOM_APPROVED_IMAGE }}
+          EXPECTED: ${{ needs.publish.outputs.image }}
+        run: |
+          test -n "$EXPECTED"
+          test "$EXPECTED" = "$APPROVED"
+      - &edge
+        name: Require anonymous access denial
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in admin api/endpoints; do
+            status=$(curl --silent --show-error --max-time 10 -o /dev/null \
+              -w '%{http_code}' "https://osomapi.uzzy.cloud/$path")
+            [[ $status == 401 || $status == 403 ]] || { echo "Unexpected status $status for $path"; exit 1; }
+          done
+      - name: Invoke restricted deployment account without a remote command
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.OSOM_DEPLOY_KEY }}
+          DESTINATION: ${{ vars.OSOM_DEPLOY_TARGET }}
+          KNOWN_HOSTS: ${{ secrets.OSOM_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ $DESTINATION =~ ^[a-z][a-z0-9-]*@[a-zA-Z0-9.-]+$ ]]
+          umask 077
+          directory=$(mktemp -d)
+          trap 'rm -f "$directory/key" "$directory/known_hosts"; rmdir "$directory"' EXIT
+          printf '%s\n' "${DEPLOY_KEY:?}" > "$directory/key"
+          printf '%s\n' "${KNOWN_HOSTS:?}" > "$directory/known_hosts"
+          unset DEPLOY_KEY KNOWN_HOSTS
+          ssh -F /dev/null -T -n -a -x -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes -o ConnectTimeout=10 \
+            -o UserKnownHostsFile="$directory/known_hosts" -i "$directory/key" \
+            "$DESTINATION" >/dev/null
+      - *edge

@@ -1,95 +1,84 @@
-# OsomAPI development release (PR 23)
+# OsomAPI development release
 
-**Target** is https://osomapi.uzzy.cloud/admin. The host can serve a placeholder.
-A successful HTTP request alone does not establish a deployment.
+The target is https://osomapi.uzzy.cloud/admin. A 200 response with a placeholder
+does not indicate a successful deployment. This workflow never merges PR 23.
 
 ## Plan and handoff, 2026-12-16
 
-1. Done. Check PR head and freeze dependencies. Baseline 3684afe passed 106 Rust and
-   12 Node tests on Windows. The first Ubuntu run failed on Windows-only process APIs.
+1. Done. Freeze dependencies and reproduce the Windows-only process API failure
+   in Ubuntu CI. The original Windows baseline passed 106 Rust and 12 Node tests.
 2. Done. Exclude the interpreter runner at compile time on non-Windows and with
-   `--features hosted`. Nonblank scripts fail both configuration validation and direct
-   mapping of a saved snapshot. Blank mappings keep their previous behavior.
-   Windows desktop tests cover the original trusted local mode. Python isolated mode
-   is not a security boundary. Do not copy a desktop binary to the server.
-3. Done locally. Hosted service passed 15 tests, one remote database case skipped.
-   Loopback returned 401 without auth, 400 with a script and the field name,
-   200 with a blank script. Five separate promotion tests include a simulated
-   failed activation and rollback. Host commands in that test are stubs.
-4. Pending until the checks on the actual revision pass. GitGuardian flagged a
-   historical admin.js commit and Codacy requires action. Investigate with the
-   owners, rotate a real credential if found and rerun checks. No bypass, dismissal
-   or history change is part of this release.
-5. Pending operator review. Confirm proxy isolation, state backup and host adapter,
-   approve exactly one SHA and digest, verify externally, then remove approval.
-   No server setup or activation is implied by these files.
+   `--features hosted`. Hosted tests cover both configuration validation and direct
+   mapping of saved snapshots. Blank mappings keep their previous behavior.
+   The original trusted Windows desktop mode retains its own tests. Python
+   isolated mode is not a security boundary. Do not copy a desktop binary to the host.
+3. Verified locally. Hosted service passed 15 tests, one remote database case
+   skipped. Loopback returned 401 without auth, 400 with a script and the field
+   name, 200 with a blank script. In Actions the Linux workspace passed 102 Rust
+   and 12 Node tests and Windows passed 8 library tests before Compose integration.
+4. Compose replaces the earlier file-transfer proposal. Only the current
+   [workflow](../../.github/workflows/osom-dev.yml) and [image build](image.sh)
+   apply. No host installer from earlier commits should be installed.
+5. Remaining gates. Verify the current run, resolve GitGuardian's historical
+   admin.js finding and Codacy's review requirement with the owners. Rotate any
+   genuine credential. No rule changes or history rewrites. Keep the route closed
+   until the access checks and isolated deployment below are verified.
 
-## Build and trust boundary
+## Build and publication
 
-A push to `feat/admin-console` runs the [workflow](../../.github/workflows/osom-dev.yml)
-on GitHub-hosted runners. The token can only read repository contents. No deploy
-credentials, repository secret references or self-hosted runners are needed.
-Linux and Windows tests precede a Linux x86-64 release build, SQLite tests and
-loopback checks. The public artifact contains one executable and expires in seven
-days. Treat it as untrusted until reviewed. A passing build alone cannot deploy.
+Pushes to `feat/admin-console` run on ephemeral GitHub-hosted machines. No server
+key is available to build jobs. After both test jobs, run release tests, build
+the Linux amd64 executable, copy its exact dynamic dependencies into a scratch
+image and smoke-test it with disposable SQLite storage. The seven-day artifact
+contains the image tar only. Never include a state database, env file or keys.
 
-The operator runs a **separately reviewed copy** of `promote.py` from a trusted
-directory with Python 3.11+, GitHub CLI signed in with read access, and OpenSSH.
-Do not run commands supplied by the candidate with access to release credentials.
-The script is intentionally bound to PR 23, its source repository, push branch,
-workflow ID and the GitHub App IDs of the checks. A replacement workflow needs
-independent review. Missing, ambiguous, failed and pending checks block transfer.
-The script verifies the archive digest and reads one bounded ELF entry in memory.
-Compare the executable SHA-256 with the reviewed run summary. A checksum protects
-integrity, not the behavior of the program.
+The publication job has no checkout and requires a current open PR head,
+the named GitHub App checks and successful commit statuses. Missing, failed,
+pending or ambiguous required checks stop publication. Rerun after checks
+complete. Publish the exact tested image to GHCR using only the ephemeral
+GitHub token. The revision tag is for discovery. Use the immutable
+`ghcr.io/uzzysan/osomapi-dev@sha256:…` from the publish summary for deployment.
 
-```sh
-python3 -I -B promote.py "$COMMIT" "$RUN_ID"
-# Only after independent review and host authorization
-python3 -I -B promote.py "$COMMIT" "$RUN_ID" --approved-sha256 "$DIGEST" --deploy
-```
+## Before approving the environment
 
-## Server contract for infrastructure review
+- Review the SHA, changes to this workflow and security reports. Verify the SSH
+  host fingerprint independently. Keep the release key and pinned known-hosts
+  entry in **environment** secrets `OSOM_DEPLOY_KEY` and `OSOM_KNOWN_HOSTS`.
+  Restrict `osomapi-dev` to the PR branch and a required owner reviewer.
+  Set environment variable `OSOM_DEPLOY_TARGET` to the dedicated user@host on
+  port 22. The key must permit only the fixed Compose pull/up/status command,
+  with forwarding, interactive shells and PTYs disabled. No remote arguments
+  or files are sent. The workflow never receives runtime credentials.
+- Configure a separate, read-only registry identity on the host if necessary.
+  Save the previous Compose configuration and image digest. Drain writes,
+  take a consistent SQLite backup including pending WAL state and verify
+  restoration. Pin the new digest in server-side Compose, verify the resolved
+  reference, then set the full matching `OSOM_APPROVED_IMAGE` environment variable
+  and approve the job. The variable is an operator assertion. The restricted
+  SSH interface cannot independently read the server's Compose file.
+- Run as 65532:65532, read-only root, no capabilities, no privilege escalation,
+  no host port, no container socket, no outbound access. Mount writable private
+  storage only at `/data`. Default state is `/data/state.db`, internal HTTP port
+  8080. Use a fresh random `OSOM_ADMIN_TOKEN` of at least 32 bytes from a protected
+  host-only env file. No production secrets. Use only synthetic data. Admin
+  destinations and environment lookups are trusted features. Keep the gateway
+  on the isolated network and verify egress denial independently of Compose.
+- Protect every path including ingestion, status, assets and admin. Require
+  a private access gateway that preserves Authorization for the service and
+  returns 401 or 403 to anonymous callers. Check both IPv4 and IPv6 if present.
+  Do not log request bodies, tokens or SSH output.
 
-- Keep a deny-by-default HTTPS gateway in front of **every** path including assets,
-  health, API and ingestion. Require a private network or an authenticated identity
-  aware proxy. Preserve the service Authorization header. Avoid logging tokens or
-  request bodies. Probe from outside without credentials and require denial or the
-  identity provider before routing traffic. The service itself serves public HTML.
-- Use only synthetic data and a new private SQLite state directory. Set
-  `OSOM_HOST=127.0.0.1`, `OSOM_PORT=18198`, absolute `OSOM_STATE_DB` and an independent
-  random `OSOM_ADMIN_TOKEN` of at least 32 bytes via a server-only protected
-  environment file. Do not reuse deployment credentials or production secrets.
-  Use a separate unprivileged runtime account, no host mounts or container socket,
-  read-only filesystem except isolated data, no outbound access to other services,
-  metadata or the Internet. Enforce network isolation outside the application.
-  Admin-configured destinations, provider URLs and environment lookups are trusted
-  features. Keep the route closed if these controls cannot be enforced.
-- The example adapter assumes a pre-provisioned, sandboxed system unit
-  `osom-dev.service` running `/var/lib/osom-dev-release/osom-service` with its working
-  directory outside that tree. Use SIGINT for graceful shutdown. The release account
-  owns the staging directory and can only restart/stop this unit through the host's
-  service policy. Runtime can traverse and execute but cannot write there.
-  Do not grant sudo, shell access, Docker access or a generic service management role.
-- Provision the SSH alias `osom-dev-release` on the operator workstation with a
-  dedicated identity and independently verified host key. Restrict its server key
-  to a forced command running a reviewed root-owned copy of `receive.sh`, no
-  forwarding or PTY. Install the reviewed `activate.sh` as root-owned
-  `/usr/local/libexec/osom-dev-activate` only if this systemd contract matches the
-  actual host. Neither script runs as root. No automatic installation.
-- Before promotion, isolate the proxy, drain writes, back up SQLite consistently
-  including any outstanding WAL state and verify restoration. Record previous
-  binary digest. Ops alone sets root-owned `/etc/osom-dev/approved` to the exact
-  lowercase commit and binary digest separated by one space. Remove it immediately
-  after the attempt. The receiver locks, bounds and verifies the stream. The
-  adapter preserves the previous executable and replaces it on the same filesystem.
-- Check authenticated panel and synthetic mapping, unauthenticated denial,
-  script rejection, retention, and outbound isolation before opening the gate.
-  Failed local readiness or auth restores the previous executable or stops a
-  first launch. On transport timeout, inspect the host before retrying. On external
-  failure close the route, stop the unit and restore the known-good binary and
-  matching state backup. Binary rollback alone does not reverse data changes.
+## Verification and rollback
+
+The deploy job rechecks the head, providers, digest assertion and anonymous
+denial before its SSH step. It checks denial again after SSH. A successful
+forced command alone cannot prove application readiness. Verify the live
+container digest, internal /readyz, authenticated panel, blank mapping,
+script rejection, anonymous denial and network isolation before acceptance.
+On timeout inspect the host before retrying. On failure close the route,
+stop writes, restore the previous pinned Compose configuration and matching
+data backup, rerun the restricted command and repeat the probes.
 
 References: [GitHub Actions security](https://docs.github.com/en/actions/reference/security/secure-use),
-[artifact API](https://docs.github.com/en/rest/actions/artifacts),
+[environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments),
 [Python isolated mode](https://docs.python.org/3/using/cmdline.html#cmdoption-I).
