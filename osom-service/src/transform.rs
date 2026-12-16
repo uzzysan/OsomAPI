@@ -121,6 +121,8 @@ impl Pool {
         let line = match started {
             Ok(line) => line,
             Err(err) => {
+                // Startup text may keep the Python traceback: it runs before the
+                // first cell is read, so it cannot contain submitted values.
                 let detail = self
                     .sessions
                     .get(script)
@@ -466,7 +468,10 @@ for line in sys.stdin:
         result = transform(value)
         encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     except Exception as exc:
-        fail("%s: %s" % (type(exc).__name__, exc))
+        # Only the exception type leaves the runner. Messages such as
+        # "invalid literal for int() ...: '<cell>'" embed the submitted value,
+        # and this text is persisted in the admin activity log.
+        fail(type(exc).__name__)
         continue
     if len(encoded.encode("utf-8")) > RESULT_LIMIT:
         fail("result exceeds 65536 bytes")
