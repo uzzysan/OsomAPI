@@ -35,6 +35,9 @@ fn yes() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Mapping {
     pub source: String,
+    /// Saved `transform(value)` source. Empty keeps the typed cell unchanged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub script: String,
     #[serde(flatten)]
     pub column: Field,
 }
@@ -203,6 +206,9 @@ pub fn validate_endpoint(ep: &Endpoint) -> Result<()> {
             columns.insert(&m.column.name),
             "Duplicate destination column"
         );
+        if let Err(err) = crate::transform::validate_script(&m.script) {
+            bail!("Mapping script {:?}: {err}", m.source);
+        }
     }
     ensure!(
         identifier(&ep.destination.table) && !ep.destination.table.starts_with("_osom"),
@@ -402,6 +408,28 @@ impl std::fmt::Display for MappingIssue {
     }
 }
 
+fn script_issue(source: &str, column: &str, reason: &str) -> anyhow::Error {
+    anyhow::anyhow!("mapping script failed").context(MappingIssue(format!(
+        "Mapping script {source:?} for {column:?}: {reason}"
+    )))
+}
+
+/// Column schema for the model prompt. Script source stays on the endpoint.
+pub(crate) fn prompt_mappings(ep: &Endpoint) -> Vec<Value> {
+    ep.mappings
+        .iter()
+        .map(|mapping| {
+            serde_json::json!({
+                "source": mapping.source,
+                "name": mapping.column.name,
+                "data_type": mapping.column.data_type,
+                "format": mapping.column.format,
+                "required": mapping.column.required,
+            })
+        })
+        .collect()
+}
+
 fn map_value(value: &Value, field: &Field, coerce: bool, side: &str) -> Result<Value> {
     typed(value, field, coerce).with_context(|| {
         let reason = if value.is_null() {
@@ -450,6 +478,7 @@ pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value
         }
         _ => bail!("Unsupported input format"),
     };
+    let mut scripts = crate::transform::Pool::default();
     rows.into_iter()
         .map(|row| {
             let obj = row.as_object().context("Expected record")?;
@@ -480,7 +509,11 @@ pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value
                     .find(|f| f.name == m.source)
                     .context("Missing source field")?;
                 let mut v = normalized[&m.source].clone();
-                if !v.is_null() && source.data_type == m.column.data_type {
+                if crate::transform::active(&m.script) {
+                    v = scripts.apply(&m.script, &v).map_err(|err| {
+                        script_issue(&m.source, &m.column.name, &err.to_string())
+                    })?;
+                } else if !v.is_null() && source.data_type == m.column.data_type {
                     if source.data_type == DataType::Date {
                         v = Value::String(
                             NaiveDate::parse_from_str(v.as_str().unwrap(), &source.format)?
@@ -529,4 +562,122 @@ pub fn validate_output(ep: &Endpoint, value: Value) -> Result<Vec<Value>> {
             Ok(Value::Object(out))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(script: Option<&str>) -> Endpoint {
+        let mut mapping = serde_json::json!({
+            "source": "amount",
+            "name": "total",
+            "data_type": "integer",
+            "required": true
+        });
+        if let Some(script) = script {
+            mapping["script"] = script.into();
+        }
+        serde_json::from_value(serde_json::json!({
+            "name": "orders",
+            "fields": [{"name": "amount", "data_type": "integer", "required": true}],
+            "mappings": [mapping],
+            "destination": {"engine": "sqlite", "database": "data/results.db", "table": "orders"}
+        }))
+        .unwrap()
+    }
+
+    fn map_amount(script: Option<&str>, raw: &str) -> Result<Vec<Value>> {
+        direct(&endpoint(script), raw.as_bytes(), "application/json")
+    }
+
+    #[test]
+    fn empty_script_leaves_the_value_and_still_reformats_dates() {
+        let rows = map_amount(None, r#"{"amount":7}"#).unwrap();
+        assert_eq!(rows[0]["total"], 7);
+        let mut spaced = endpoint(Some(" \n\t"));
+        assert!(validate_endpoint(&spaced).is_ok());
+        let rows = direct(&spaced, br#"{"amount":7}"#, "application/json").unwrap();
+        assert_eq!(rows[0]["total"], 7);
+        spaced.fields[0].data_type = DataType::Date;
+        spaced.fields[0].format = "%d.%m.%Y".into();
+        spaced.mappings[0].column.data_type = DataType::Date;
+        spaced.mappings[0].column.format = "%Y-%m-%d".into();
+        spaced.mappings[0].script.clear();
+        let rows = direct(&spaced, br#"{"amount":"23.11.2001"}"#, "application/json").unwrap();
+        assert_eq!(rows[0]["total"], "2001-11-23");
+    }
+
+    #[test]
+    fn saved_mapping_without_script_still_loads() {
+        let ep = endpoint(None);
+        assert!(ep.mappings[0].script.is_empty());
+        let text = serde_json::to_string(&ep.mappings).unwrap();
+        assert!(!text.contains("script"));
+    }
+
+    #[test]
+    fn prompt_omits_script_source() {
+        let ep = endpoint(Some("def transform(value):\n    return value\n"));
+        let text = serde_json::to_string(&prompt_mappings(&ep)).unwrap();
+        assert!(!text.contains("transform"));
+        assert!(text.contains("amount"));
+        assert!(text.contains("total"));
+    }
+
+    #[test]
+    fn validate_rejects_a_script_without_transform_and_an_oversized_script() {
+        let mut ep = endpoint(Some("print(1)\n"));
+        assert!(validate_endpoint(&ep).unwrap_err().to_string().contains("transform"));
+        ep.mappings[0].script = "x".repeat(16_385);
+        assert!(validate_endpoint(&ep).unwrap_err().to_string().contains("16384"));
+    }
+
+    #[test]
+    fn script_changes_each_cell_and_hides_service_env() {
+        let script = "import os\ndef transform(value):\n    leaked = [name for name in os.environ if name.startswith('OSOM_') or any(part in name.upper() for part in ('TOKEN', 'SECRET', 'PASSWORD', 'CREDENTIAL'))]\n    return value + 1 if leaked == [] else leaked\n";
+        let rows = map_amount(Some(script), r#"[{"amount":1},{"amount":2}]"#).unwrap();
+        assert_eq!(rows[0]["total"], 2);
+        assert_eq!(rows[1]["total"], 3);
+    }
+
+    #[test]
+    fn script_exception_names_the_mapped_field() {
+        let err = map_amount(
+            Some("def transform(value):\n    raise RuntimeError('bad cell')\n"),
+            r#"{"amount":8675309}"#,
+        )
+        .unwrap_err();
+        let issue = err.downcast_ref::<MappingIssue>().expect("field error");
+        let text = issue.to_string();
+        assert!(text.starts_with("Mapping script \"amount\" for \"total\":"));
+        assert!(text.contains("RuntimeError"));
+        assert!(text.contains("bad cell"));
+        assert!(!text.contains("8675309"));
+    }
+
+    #[test]
+    fn script_result_over_65536_bytes_is_a_field_error() {
+        let err = map_amount(
+            Some("def transform(value):\n    return 'x' * 70000\n"),
+            r#"{"amount":1}"#,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("Mapping script \"amount\" for \"total\":"));
+        assert!(text.contains("65536"));
+        assert!(!text.contains(&"x".repeat(80)));
+    }
+
+    #[test]
+    fn script_timeout_names_the_mapped_field() {
+        let err = map_amount(
+            Some("def transform(value):\n    while True:\n        pass\n"),
+            r#"{"amount":1}"#,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("Mapping script \"amount\" for \"total\":"));
+        assert!(text.contains("timed out after 2 seconds"));
+    }
 }

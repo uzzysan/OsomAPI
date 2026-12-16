@@ -2,6 +2,7 @@ mod destination;
 pub mod model;
 mod provider;
 mod store;
+mod transform;
 mod ui;
 
 use anyhow::{ensure, Context};

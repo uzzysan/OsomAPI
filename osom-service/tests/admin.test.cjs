@@ -110,3 +110,45 @@ test('history matches only configured names and distinguishes the two sides', ()
   assert.equal(diagnosticField('Connection failed', rows), null);
   assert.equal(diagnosticField(undefined, rows), null);
 });
+
+test('an uploaded file and the editor save the same script text', () => {
+  const script = 'def transform(value):\n    return value\n';
+  const uploaded = collectMappings([{ field: amount, target: total, script }]);
+  const typed = collectMappings([{ field: amount, target: total, script }]);
+  assert.deepEqual(uploaded.mappings, typed.mappings);
+  assert.equal(uploaded.mappings[0].script, script);
+  assert.deepEqual(uploaded.errors, []);
+});
+
+test('a blank script leaves the saved mapping unchanged', () => {
+  for (const script of ['', '   ', '\n']) {
+    const result = collectMappings([{ field: amount, target: total, script }]);
+    assert.deepEqual(result, {
+      fields: [amount],
+      mappings: [{ source: amount.name, ...total }],
+      errors: [],
+    });
+  }
+});
+
+test('reopening a mapped field keeps its one script', () => {
+  const script = 'def transform(value):\n    return value + 1\n';
+  const saved = {
+    fields: [amount],
+    mappings: [{ source: amount.name, ...total, script }],
+  };
+  const result = collectMappings(mappingRows(saved));
+  assert.equal(result.mappings[0].script, script);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(
+    diagnosticField('Mapping script "Amount EUR" for "total": RuntimeError: bad cell', mappingRows(saved)),
+    { index: 0, key: 'script' },
+  );
+});
+
+test('a script must define transform and stay within 16 KB', () => {
+  const missing = collectMappings([{ field: amount, target: total, script: 'print(1)\n' }]);
+  assert.equal(missing.errors[0].key, 'script');
+  const huge = collectMappings([{ field: amount, target: total, script: 'def transform(value):\n    return value\n' + ' '.repeat(17000) }]);
+  assert.equal(huge.errors[0].key, 'script');
+});

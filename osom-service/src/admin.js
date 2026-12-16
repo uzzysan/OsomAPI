@@ -18,8 +18,22 @@ const providerDefaults = new Map([
 ]);
 
 /** @typedef {{name:string, data_type:string, format:string, required:boolean}} Field */
-/** @typedef {Field & {source:string}} Column */
-/** @typedef {{field:Field, target:Field|null}} MappingRow */
+/** @typedef {Field & {source:string, script?:string}} Column */
+/** @typedef {{field:Field, target:Field|null, script:string}} MappingRow */
+
+/** @param {unknown} value */
+function scriptText(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  return value;
+}
+
+/** @param {string} script */
+function hasTransform(script) {
+  for (const line of script.split('\n')) {
+    if (/^def\s+transform\s*\(/.test(line.trim())) return true;
+  }
+  return false;
+}
 
 /** @param {string} kind */
 function connectionDefaults(kind) {
@@ -34,8 +48,8 @@ function mappingRows(config) {
   const rows = [];
   for (const field of config.fields) {
     const targets = config.mappings.filter((mapping) => mapping.source === field.name);
-    if (!targets.length) rows.push({ field, target: null });
-    for (const target of targets) rows.push({ field, target });
+    if (!targets.length) rows.push({ field, target: null, script: '' });
+    for (const target of targets) rows.push({ field, target, script: scriptText(target.script) });
   }
   return rows;
 }
@@ -72,7 +86,7 @@ function collectMappings(rows) {
   const columns = new Set();
   const mappings = [];
   const errors = [];
-  for (const [index, { field, target }] of rows.entries()) {
+  for (const [index, { field, target, script }] of rows.entries()) {
     const fail = (key, message) => errors.push({ index, key, message });
     if (!field.name.trim() || new TextEncoder().encode(field.name).length > 128)
       fail('source', 'Enter a source name of 1–128 bytes.');
@@ -83,14 +97,25 @@ function collectMappings(rows) {
       fail('source', 'Match the type, format and requirement of the earlier source.');
     if (!prior) sources.set(field.name, fieldSpec(field));
     if (sources.size > 128) fail('source', 'Use up to 128 distinct sources.');
-    if (!target?.name?.trim()) continue;
+    const source = scriptText(script);
+    if (!target?.name?.trim()) {
+      if (source) fail('column', 'Enter a column for this script, or clear the script.');
+      continue;
+    }
     if (!identifier.test(target.name))
       fail('column', 'Use a SQL name like invoice_id (up to 63 characters).');
     else if (columns.has(target.name)) fail('column', 'This column already has a source.');
     columns.add(target.name);
     const outputProblem = formatProblem(target);
     if (outputProblem) fail(types.has(target.data_type) ? 'output_format' : 'output_type', outputProblem);
-    mappings.push({ source: field.name, ...fieldSpec(target) });
+    const mapping = { source: field.name, ...fieldSpec(target) };
+    if (source) {
+      if (new TextEncoder().encode(source).length > 16384) fail('script', 'Keep the script within 16 KB.');
+      else if (!hasTransform(source))
+        fail('script', 'Define transform(value) and return the new cell value.');
+      else mapping.script = source;
+    }
+    mappings.push(mapping);
     if (mappings.length > 128) fail('column', 'Use up to 128 output columns.');
   }
   if (!mappings.length)
@@ -106,6 +131,13 @@ function collectMappings(rows) {
 function diagnosticField(detail, definitions) {
   if (typeof detail !== 'string') return null;
   for (const [index, { field, target }] of definitions.entries()) {
+    if (
+      target?.name &&
+      detail.startsWith(
+        'Mapping script ' + JSON.stringify(field.name) + ' for ' + JSON.stringify(target.name) + ': ',
+      )
+    )
+      return { index, key: 'script' };
     if (detail.startsWith('Inbound field ' + JSON.stringify(field.name) + ': '))
       return { index, key: 'source' };
     if (target?.name && detail.startsWith('Destination column ' + JSON.stringify(target.name) + ': '))
@@ -157,6 +189,21 @@ function clearErrors(form) {
   summary.replaceChildren();
 }
 let errorNumber = 0;
+let transformIds = 0;
+function applyMode(row) {
+  const selected = row.querySelector('[data-mode]:checked');
+  const mode = selected ? selected.dataset.mode : 'editor';
+  for (const pane of row.querySelectorAll('.script-pane')) pane.hidden = pane.dataset.pane !== mode;
+}
+function focusControl(node) {
+  const row = node.closest('.mapping');
+  if (row && node.dataset.key === 'script') {
+    const editorMode = row.querySelector('[data-mode="editor"]');
+    if (editorMode) editorMode.checked = true;
+    applyMode(row);
+  }
+  node.focus();
+}
 function showErrors(form, errors, focus = true) {
   clearErrors(form);
   if (!errors.length) return false;
@@ -170,7 +217,7 @@ function showErrors(form, errors, focus = true) {
     node.setAttribute('aria-invalid', 'true');
     node.setAttribute('aria-describedby', detail.id);
     node.after(detail);
-    summary.append(button(label + ' · ' + reason, () => node.focus(), 'link'));
+    summary.append(button(label + ' · ' + reason, () => focusControl(node), 'link'));
   }
   if (focus) summary.focus();
   return true;
@@ -200,6 +247,61 @@ function createSide(prefix, key, title, definition) {
   add('Required', prefix + '_required', required);
   return side;
 }
+function createTransform(script) {
+  const box = element('div', null, 'transform');
+  box.setAttribute('role', 'group');
+  const modeName = 'script-mode-' + ++transformIds;
+  const modes = element('div', null, 'script-modes');
+  function mode(value, label) {
+    const input = element('input');
+    input.type = 'radio';
+    input.name = modeName;
+    input.value = value;
+    input.dataset.mode = value;
+    input.checked = value === 'editor';
+    const wrapper = element('label', label, 'check');
+    wrapper.prepend(input);
+    return wrapper;
+  }
+  modes.append(mode('file', 'Plik'), mode('editor', 'Edytor'));
+  const filePane = element('div', null, 'script-pane');
+  filePane.dataset.pane = 'file';
+  filePane.hidden = true;
+  const file = element('input');
+  file.type = 'file';
+  file.accept = '.py,text/x-python';
+  file.dataset.key = 'script-file';
+  const fileLabel = element('label', 'Plik .py');
+  fileLabel.append(file);
+  filePane.append(fileLabel);
+  const editorPane = element('div', null, 'script-pane');
+  editorPane.dataset.pane = 'editor';
+  const hint = element('div', null, 'script-hint');
+  hint.id = modeName + '-hint';
+  hint.append(
+    element(
+      'p',
+      'value to aktualna wartość komórki wejściowej. return zastępuje wartość kolumny wyjściowej.',
+    ),
+    element(
+      'p',
+      'Liczba całkowita zostaje liczbą, prawda i fałsz zostają prawdą i fałszem, a kwota, data i zwykły tekst zostają tekstem. Puste pole, które nie jest wymagane, to null. Typ json przekazuje wartość tak, jak przyszła. Nie wypisuj wyniku.',
+    ),
+    element('pre', 'def transform(value):\n    return value', 'script-example'),
+    element('p', 'Jedna komórka ma 2 sekundy, a wynik może mieć do 64 KB.'),
+  );
+  const area = element('textarea');
+  area.className = 'script-editor';
+  area.dataset.key = 'script';
+  area.spellcheck = false;
+  area.value = script || '';
+  area.rows = 8;
+  area.setAttribute('aria-label', 'Python transform');
+  area.setAttribute('aria-describedby', hint.id);
+  editorPane.append(hint, area);
+  box.append(element('span', 'Script', 'script-title'), modes, filePane, editorPane);
+  return box;
+}
 function seedNewColumn(row) {
   const column = fieldControl(row, 'column');
   function copySource() {
@@ -221,7 +323,11 @@ function readMappingRow(row) {
       required: fieldControl(row, prefix + '_required').checked,
     };
   }
-  return { field: readSide('source', 'input'), target: readSide('column', 'output') };
+  return {
+    field: readSide('source', 'input'),
+    target: readSide('column', 'output'),
+    script: fieldControl(row, 'script').value,
+  };
 }
 // Authentication, navigation and request state.
 function startConsole() {
@@ -426,7 +532,7 @@ function startConsole() {
           },
     );
     if (entry) {
-      for (const { field, target } of mappingRows(config)) addRow(field, target);
+      for (const { field, target, script } of mappingRows(config)) addRow(field, target, script);
     } else addRow();
     updateDestination();
     updateRows();
@@ -454,12 +560,38 @@ function startConsole() {
     }
   });
 
-  function addRow(field = {}, target = {}) {
+  function addRow(field = {}, target = {}, script = '') {
     const row = element('div', null, 'mapping');
     row.append(
       createSide('input', 'source', 'Source field', field),
+      createTransform(script),
       createSide('output', 'column', 'Column', target || {}),
     );
+    const file = row.querySelector('[data-key="script-file"]');
+    file.addEventListener('change', () => {
+      const chosen = file.files && file.files[0];
+      if (!chosen) return;
+      const label = 'Row ' + ([...rows.children].indexOf(row) + 1);
+      if (!chosen.name.toLowerCase().endsWith('.py')) {
+        showErrors(editor, [[file, label, 'Choose a .py file.']], true);
+        return;
+      }
+      if (chosen.size > 16384) {
+        showErrors(editor, [[file, label, 'Keep the script within 16 KB.']], true);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        fieldControl(row, 'script').value = typeof reader.result === 'string' ? reader.result : '';
+        const editorMode = row.querySelector('[data-mode="editor"]');
+        if (editorMode) editorMode.checked = true;
+        applyMode(row);
+        dirty = true;
+        clearErrors(editor);
+        focusControl(fieldControl(row, 'script'));
+      };
+      reader.readAsText(chosen);
+    });
     const remove = button(
       '×',
       () => {
@@ -484,6 +616,8 @@ function startConsole() {
       const hasColumn = !!fieldControl(row, 'column').value.trim();
       if (hasColumn) mapped++;
       row.querySelector('.mapping-state').textContent = hasColumn ? 'Mapped' : 'Validation only';
+      const transform = row.querySelector('.transform');
+      if (transform) transform.setAttribute('aria-label', 'Row ' + (index + 1) + ' script');
       row.querySelector('.remove').setAttribute('aria-label', 'Remove row ' + (index + 1));
       row.querySelector('.remove').title = 'Remove row ' + (index + 1);
       for (const [sideIndex, side] of [...row.querySelectorAll('.side')].entries()) {
@@ -510,7 +644,8 @@ function startConsole() {
     dirty = true;
     if (event.target === input('engine')) updateDestination();
     if (rows.contains(event.target)) {
-      const key = event.target.dataset.key;
+      if (event.target.dataset.mode) applyMode(event.target.closest('.mapping'));
+      const key = event.target.dataset.key || '';
       if (key.endsWith('_type')) {
         const format = fieldControl(event.target.closest('.mapping'), key.replace('_type', '_format'));
         format.value = event.target.value === 'decimal' ? '' : formats.get(event.target.value) || '';
@@ -741,7 +876,8 @@ function startConsole() {
     openEndpoint(endpoint);
     const match = diagnosticField(detail, mappingRows(endpoint.config));
     const destination = match && fieldControl(rows.children.item(match.index), match.key);
-    (destination || byId('mapping-heading')).focus();
+    if (destination) focusControl(destination);
+    else byId('mapping-heading').focus();
   }
   function failurePanel(job, detail) {
     const issue = element('div', null, 'problem');

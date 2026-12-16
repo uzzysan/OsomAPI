@@ -46,6 +46,8 @@ Configure the following settings.
 - **Mappings**: source field → destination column, type, format and required status.
   A source can feed multiple columns. Leave its column blank to validate a field
   without writing it. Unknown source fields and duplicate column names are rejected.
+  Each mapped field can store one Python script. The endpoint stores the script text.
+  An empty script copies the cell through, including a date or datetime reformat.
 - **Database**: SQLite file, or PostgreSQL/MySQL host, port, database, username and
   password *environment variable name*. The database itself must exist for remote
   engines. SQLite parent directories must exist. Use **Create table if missing**
@@ -73,6 +75,28 @@ Native SQL DATE/TIMESTAMP columns store date values, not a display pattern; form
 preferences control parsing and mapping. SQLite decimals are stored as exact text.
 JSON fields store an entire JSON value in one column; nested field-path mapping is
 not implemented.
+
+### Cell script
+
+A mapped field may define this function. `value` is the current input cell. `return`
+replaces the output column. The editor and an uploaded `.py` file are two ways to
+enter that same text. The panel shows this contract before the first line is written:
+
+```python
+def transform(value):
+    return value
+```
+
+An integer stays a number, true and false stay booleans, and a decimal, date, datetime
+or plain string stays text. An optional empty cell is `null`. A json cell is passed
+through unchanged. The script receives only that cell. It does not receive credentials
+or the service environment. Do not print the result; the return value is the cell.
+
+An exception fails that field. History records `Mapping script "<source>" for "<column>": …`
+and the console focuses the script. Limits: 16384 bytes of script, 15 seconds to start
+the interpreter, 2 seconds per cell after it is ready, and 65536 bytes of result.
+The service runs the script locally through `uv` (`python -I`, no project, no config,
+no env file, offline). This is the operator's own code on their own service.
 
 ## Add an LLM connection
 

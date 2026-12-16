@@ -35,3 +35,7 @@ Codacy rules on this file disagree with each other, so none are disabled:
 - Security asks to stop `object[key]`. Membership and examples now use `Set` and `Map`. Another rule forbids ES2015 `Set`, `Map`, `const`, arrows and destructuring, while a third rule asks for `Set` and `for…of`. The closed lookups stay, because they remove the injection sink.
 - `null` remains the explicit empty result: no column, no provider match, and no HTTP body. Replacing it with `undefined` trips the same family of rules and would blur a missing column with a missing value.
 - GitGuardian incident 43349801 points at commit `b718812` in `osom-service/src/admin.js`, where a field label said Password beside an environment-variable name. The current tree stores only the variable name. History is not rewritten and the alert is not dismissed.
+
+## Cell script
+
+Optional `transform(value)` on a mapped field. Empty text keeps the current copy, including date reformatting. The editor and a `.py` upload save the same script text on the endpoint. The child process receives the cell value only. Limits: 16384 bytes, 15 seconds to start, 2 seconds per cell, 65536 bytes of result. The panel states the contract in Polish, including `def transform(value): return value`.
