@@ -143,7 +143,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for path in admin api/endpoints; do
+          for path in '' admin assets/admin.js api/endpoints api/jobs healthz readyz orders; do
             status=$(curl --silent --show-error --max-time 10 -o /dev/null \
               -w '%{http_code}' "https://osomapi.uzzy.cloud/$path")
             [[ $status == 401 || $status == 403 ]] || { echo "Unexpected status $status for $path"; exit 1; }
