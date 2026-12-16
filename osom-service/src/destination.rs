@@ -207,7 +207,7 @@ macro_rules! writer {
 }
 fn decimal(v: &Value) -> Result<Option<rust_decimal::Decimal>> {
     v.as_str()
-        .map(rust_decimal::Decimal::from_str)
+        .map(rust_decimal::Decimal::from_str_exact)
         .transpose()
         .map_err(Into::into)
 }
@@ -260,7 +260,9 @@ fn check_scale(column: &str, scale: Option<i64>, rows: &[Value]) -> Result<()> {
     if let Some(scale) = scale {
         for row in rows {
             if let Some(value) = row[column].as_str() {
-                let number = rust_decimal::Decimal::from_str(value)?;
+                let number = rust_decimal::Decimal::from_str_exact(value).map_err(|_| {
+                    anyhow::anyhow!("Destination decimal column cannot represent the value")
+                })?;
                 ensure!(
                     i64::from(number.normalize().scale()) <= scale,
                     "Destination decimal column would round the value"

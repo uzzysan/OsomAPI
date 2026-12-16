@@ -337,7 +337,9 @@ pub fn typed(value: &Value, field: &Field, coerce: bool) -> Result<Value> {
                 "Field {} must be decimal",
                 field.name
             );
-            let mut d = Decimal::from_str(&text).map_err(|_| bad())?;
+            // Exact parsing: a value that cannot be represented must fail here
+            // instead of being rounded into something smaller or zero.
+            let mut d = Decimal::from_str_exact(&text).map_err(|_| bad())?;
             if !field.format.is_empty() {
                 let scale: u32 = field.format.parse()?;
                 ensure!(
@@ -400,18 +402,30 @@ pub fn records(value: Value) -> Result<Vec<Value>> {
 
 // Only configured labels and a fixed reason may reach the admin activity log.
 #[derive(Debug)]
-pub(crate) struct MappingIssue(String);
+pub(crate) struct MappingIssue {
+    message: String,
+    // A failing transform is final: the value it should have produced does not
+    // exist, so re-extraction by a language model cannot stand in for it.
+    blocking: bool,
+}
+
+impl MappingIssue {
+    pub(crate) fn blocking(&self) -> bool {
+        self.blocking
+    }
+}
 
 impl std::fmt::Display for MappingIssue {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 fn script_issue(source: &str, column: &str, reason: &str) -> anyhow::Error {
-    anyhow::anyhow!("mapping script failed").context(MappingIssue(format!(
-        "Mapping script {source:?} for {column:?}: {reason}"
-    )))
+    anyhow::anyhow!("mapping script failed").context(MappingIssue {
+        message: format!("Mapping script {source:?} for {column:?}: {reason}"),
+        blocking: true,
+    })
 }
 
 /// Column schema for the model prompt. Script source stays on the endpoint.
@@ -437,7 +451,10 @@ fn map_value(value: &Value, field: &Field, coerce: bool, side: &str) -> Result<V
         } else {
             format!("expected {:?} with the configured format", field.data_type)
         };
-        MappingIssue(format!("{side} {:?}: {reason}", field.name))
+        MappingIssue {
+            message: format!("{side} {:?}: {reason}", field.name),
+            blocking: false,
+        }
     })
 }
 
@@ -667,8 +684,58 @@ mod tests {
         let text = issue.to_string();
         assert!(text.starts_with("Mapping script \"amount\" for \"total\":"));
         assert!(text.contains("RuntimeError"));
-        assert!(text.contains("bad cell"));
+        // The exception message is not kept: it can quote the submitted cell.
+        assert!(!text.contains("bad cell"));
         assert!(!text.contains("8675309"));
+        assert!(issue.blocking());
+    }
+
+    #[cfg(all(windows, not(feature = "hosted")))]
+    #[test]
+    fn script_exception_cannot_carry_a_submitted_value() {
+        let err = map_amount(
+            Some("def transform(value):\n    raise ValueError(str(value))\n"),
+            r#"{"amount":8675309}"#,
+        )
+        .unwrap_err();
+        let text = err
+            .downcast_ref::<MappingIssue>()
+            .expect("field error")
+            .to_string();
+        assert!(text.contains("ValueError"));
+        assert!(!text.contains("8675309"));
+    }
+
+    #[test]
+    fn a_rejected_value_does_not_block_the_llm_fallback() {
+        let mut ep = endpoint(None);
+        ep.mappings[0].column.data_type = DataType::Date;
+        ep.mappings[0].column.format = "%Y-%m-%d".into();
+        let err = direct(&ep, br#"{"amount":7}"#, "application/json").unwrap_err();
+        let issue = err.downcast_ref::<MappingIssue>().expect("field error");
+        assert!(!issue.blocking());
+    }
+
+    #[test]
+    fn decimal_precision_beyond_representation_is_rejected() {
+        let ep: Endpoint = serde_json::from_value(serde_json::json!({
+            "name": "orders",
+            "fields": [{"name": "amount", "data_type": "decimal", "format": "2", "required": true}],
+            "mappings": [{"source": "amount", "name": "total", "data_type": "decimal", "format": "2", "required": true}],
+            "destination": {"engine": "sqlite", "database": "data/results.db", "table": "orders"}
+        }))
+        .unwrap();
+        let rows = direct(&ep, br#"{"amount":"12.34"}"#, "application/json").unwrap();
+        assert_eq!(rows[0]["total"], "12.34");
+        // 30 decimal places cannot be represented exactly. Rounding it to zero
+        // would pass the scale check and write a wrong amount.
+        let tiny = br#"{"amount":"0.000000000000000000000000000001"}"#;
+        let err = direct(&ep, tiny, "application/json").unwrap_err();
+        let text = err
+            .downcast_ref::<MappingIssue>()
+            .expect("field error")
+            .to_string();
+        assert!(text.contains("Inbound field \"amount\""), "{text}");
     }
 
     #[cfg(all(windows, not(feature = "hosted")))]

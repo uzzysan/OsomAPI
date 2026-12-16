@@ -549,6 +549,17 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
         let (rows, route) = match model::direct(&ep, &raw, row.get("content_type")) {
             Ok(rows) => (rows, "direct"),
             Err(validation) => {
+                // A saved transform that raised is not an extraction problem:
+                // letting a model resubmit the row would ship values the
+                // operator never configured and hide a broken script.
+                if validation
+                    .downcast_ref::<model::MappingIssue>()
+                    .is_some_and(|issue| issue.blocking())
+                {
+                    return Err(validation.context(
+                        "Mapping script failed; the LLM fallback cannot replace the configured transformation",
+                    ));
+                }
                 let p: Option<String> = row.get("provider");
                 sqlx::query("UPDATE jobs SET route=? WHERE id=?")
                     .bind(if p.is_some() { "llm" } else { "rejected" })
