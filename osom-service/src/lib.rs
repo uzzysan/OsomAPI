@@ -556,6 +556,10 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
                     .downcast_ref::<model::MappingIssue>()
                     .is_some_and(|issue| issue.blocking())
                 {
+                    sqlx::query("UPDATE jobs SET route='direct' WHERE id=?")
+                        .bind(id)
+                        .execute(&app.db)
+                        .await?;
                     return Err(validation.context(
                         "Mapping script failed; the LLM fallback cannot replace the configured transformation",
                     ));
