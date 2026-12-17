@@ -329,7 +329,7 @@ async fn get_job(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let row = sqlx::query("SELECT * FROM jobs WHERE id=?")
+    let row = sqlx::query("SELECT id,endpoint,state,route,error,row_count,attempts,created_at,updated_at,token_hash FROM jobs WHERE id=?")
         .bind(id)
         .fetch_optional(&app.db)
         .await?
