@@ -357,14 +357,19 @@ async fn retry_job(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     app.admin(&h)?;
-    let n=sqlx::query("UPDATE jobs SET state='queued',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state='failed' AND (payload IS NOT NULL OR prepared IS NOT NULL)").bind(&id).execute(&app.db).await?.rows_affected();
-    if n == 0 {
+    let endpoint: Option<String> = sqlx::query_scalar(
+        "UPDATE jobs SET state='queued',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state='failed' AND (payload IS NOT NULL OR prepared IS NOT NULL) RETURNING endpoint",
+    )
+    .bind(&id)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(endpoint) = endpoint else {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "Only retained failed jobs can be retried".into(),
         ));
-    }
-    store::event(&app.db, Some(&id), "", "retry_requested", "")
+    };
+    store::event(&app.db, Some(&id), &endpoint, "retry_requested", "")
         .await
         .map_err(|_| internal())?;
     app.wake.notify_one();
