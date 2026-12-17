@@ -203,7 +203,11 @@ pub fn validate_endpoint(ep: &Endpoint) -> Result<()> {
             m.source
         );
         ensure!(
-            columns.insert(&m.column.name),
+            columns.insert(if ep.destination.engine == Engine::Postgres {
+                m.column.name.clone()
+            } else {
+                m.column.name.to_ascii_lowercase()
+            }),
             "Duplicate destination column"
         );
         if let Err(err) = crate::transform::validate_script(&m.script) {
