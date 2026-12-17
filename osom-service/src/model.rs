@@ -511,7 +511,13 @@ pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value
                 normalized.insert(
                     f.name.clone(),
                     map_value(
-                        obj.get(&f.name).unwrap_or(&Value::Null),
+                        obj.get(&f.name)
+                            .filter(|value| {
+                                ep.input_format != "csv"
+                                    || f.required
+                                    || value.as_str() != Some("")
+                            })
+                            .unwrap_or(&Value::Null),
                         f,
                         ep.input_format == "csv",
                         "Inbound field",
