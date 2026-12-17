@@ -17,6 +17,21 @@ pub fn page() -> String {
                     button {"data-tab":"history","Attempt history"}
                     button {"data-tab":"providers","LLM connections"}
                 }
+                div {class:"prefs",
+                    label {"Language"
+                        select {id:"language",
+                            option {value:"en","English"}
+                            option {value:"pl","Polski"}
+                        }
+                    }
+                    label {"Theme"
+                        select {id:"theme",
+                            option {value:"auto","Auto"}
+                            option {value:"light","Light"}
+                            option {value:"dark","Dark"}
+                        }
+                    }
+                }
                 button {id:"logout",hidden:true,"Lock console"}
             }
             main {

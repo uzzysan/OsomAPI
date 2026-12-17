@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { collectMappings, mappingRows, connectionDefaults, diagnosticField } = require('../src/admin.js');
@@ -151,4 +153,76 @@ test('a script must define transform and stay within 16 KB', () => {
   assert.equal(missing.errors[0].key, 'script');
   const huge = collectMappings([{ field: amount, target: total, script: 'def transform(value):\n    return value\n' + ' '.repeat(17000) }]);
   assert.equal(huge.errors[0].key, 'script');
+});
+
+const { pythonTokens, failureFacts, polish, setLanguage } = require('../src/admin.js');
+
+test('Python tokens rebuild the source exactly and are classified safely', () => {
+  const source = [
+    '# note',
+    'import os',
+    "@decorator",
+    'def transform(value):',
+    "    s = f'''it's \"multi\"''' + r'x\\'y' + \"z\"",
+    '    return len(value) + 0x1F + 1.5e3',
+  ].join('\n');
+  const tokens = pythonTokens(source);
+  assert.equal(tokens.map(([, text]) => text).join(''), source);
+  const kinds = Object.fromEntries(tokens.filter(([kind]) => kind !== 'text' && kind !== 'name').map(([kind, text]) => [text.trim(), kind]));
+  assert.equal(kinds['# note'], 'comment');
+  assert.equal(kinds['import'], 'keyword');
+  assert.equal(kinds['@decorator'], 'decorator');
+  assert.equal(kinds["f'''it's \"multi\"'''"], 'string');
+  assert.equal(kinds["r'x\\'y'"], 'string');
+  assert.equal(kinds['0x1F'], 'number');
+  assert.equal(kinds['1.5e3'], 'number');
+  assert.equal(kinds['len'], 'builtin');
+  // An unterminated string simply lasts to the end of the source.
+  const open = pythonTokens("s = 'never closed\nprint(1)");
+  assert.deepEqual(open.at(-1), ['string', "'never closed\nprint(1)"]);
+});
+
+test('a server without Python refuses scripts', () => {
+  const script = 'def transform(value):\n    return value\n';
+  const options = { pythonTransforms: false };
+  const refused = collectMappings([{ field: amount, target: total, script }], options);
+  assert.equal(refused.errors[0].key, 'script');
+  assert.match(refused.errors[0].message, /not run on this server/);
+  assert.deepEqual(collectMappings([{ field: amount, target: total }], options).errors, []);
+});
+
+test('failure facts name only what the server sent and translate', () => {
+  setLanguage('en');
+  assert.deepEqual(failureFacts({ code: 'field_invalid' }), []);
+  assert.deepEqual(
+    failureFacts({ code: 'column_invalid', side: 'column', field: 'total', row: 3, reason: 'invalid_value' }),
+    ['Column: total', 'Row: 3', 'Reason: The value does not match the configured type and format'],
+  );
+  assert.deepEqual(failureFacts({ code: 'unexpected_fields', names: ['a', 'b'] }), ['Unknown fields: a, b']);
+  setLanguage('pl');
+  assert.deepEqual(
+    failureFacts({ code: 'field_invalid', side: 'inbound', field: 'kwota', row: 2, reason: 'missing_required' }),
+    ['Pole: kwota', 'Rekord: 2', 'Powód: Brakuje wymaganej wartości'],
+  );
+  setLanguage('en');
+});
+
+test('every translated text has a Polish entry', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'admin.js'), 'utf8');
+  const used = new Set();
+  for (const match of source.matchAll(/\b(?:t|compose)\('((?:[^'\\]|\\.)*)'/g)) used.add(match[1]);
+  const missing = [...used].filter((text) => !polish[text]);
+  assert.deepEqual(missing, []);
+  const page = fs.readFileSync(path.join(__dirname, '..', 'src', 'ui.rs'), 'utf8');
+  const labels = [...page.matchAll(/"([^"]*)"/g)]
+    .map((match) => match[1])
+    // Provider names and product names stay as they are.
+    .filter(
+      (text) =>
+        /^[A-Z]/.test(text) &&
+        /\s/.test(text) &&
+        !/^(POST|GET|Google Gemini|Local Ollama|OpenAI)/.test(text),
+    );
+  assert.deepEqual(labels.filter((text) => !polish[text]), []);
+  assert.doesNotMatch(page, /[ąćęłńóśźż]/i);
 });
