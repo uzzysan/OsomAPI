@@ -175,17 +175,19 @@ history and retries require the admin token.
 A failed job returns a `failure` object next to the existing `error` string, which
 is unchanged. Existing clients can ignore it. A report is built from a fixed set
 of values and never contains submitted values, provider replies, connection
-details or environment variable names.
+details or environment variable names. `GET /api/jobs/{id}` omits configured
+field and column names and does not echo unexpected keys, even for older jobs
+or when polled with an admin token. Use the job ID and record number to ask
+an operator for help. Only admin history and events include mapping labels.
 
 | Field | Meaning |
 | --- | --- |
 | `code` | One of the codes below |
 | `message` | A fixed sentence for the code |
 | `retryable` | `true` when waiting or sending the same request again can succeed |
-| `side`, `field` | The configured inbound field or destination column that failed |
+| `side` | `inbound` for input or `column` for destination validation, without a name |
 | `reason` | `missing_required` or `invalid_value` |
 | `row` | Position of the record in the request, counted from 1 |
-| `names` | For `unexpected_fields` only: up to five of the caller's own key names |
 
 | Code | When | Retryable |
 | --- | --- | --- |

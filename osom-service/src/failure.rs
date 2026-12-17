@@ -1,14 +1,10 @@
-//! Why a job failed, in a form a caller may read.
-//!
-//! A report carries a fixed code, a configured field or column label, a record
-//! position and a fixed reason. Submitted values, provider replies, connection
-//! details and environment names never enter it.
+//! Stored diagnostics for admin history and a narrower report for job polling.
 
 use crate::model::{Endpoint, MappingIssue};
 use anyhow::Error;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
     ContentTypeMismatch,
@@ -81,7 +77,7 @@ impl Refusal {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     MissingRequired,
@@ -95,7 +91,31 @@ pub enum Side {
     Column,
 }
 
-/// The report returned with a failed job.
+/// Read only typed facts from storage, including for jobs saved before redaction.
+/// Never pass stored labels, unexpected keys or free text through to callers.
+#[derive(Deserialize)]
+pub(crate) struct CallerFailure {
+    code: Refusal,
+    reason: Option<Reason>,
+    row: Option<usize>,
+}
+
+impl CallerFailure {
+    pub(crate) fn into_report(self) -> Report {
+        Report {
+            code: self.code,
+            message: self.code.message(),
+            retryable: self.code.retryable(),
+            side: self.code.side(),
+            reason: self.reason,
+            row: self.row,
+            field: None,
+            names: Vec::new(),
+        }
+    }
+}
+
+/// Stored diagnostics, including labels for the admin-only history.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Report {
     pub code: Refusal,
@@ -219,7 +239,7 @@ impl Report {
     }
 }
 
-/// The outermost context of a failed job. It carries the caller's report, the
+/// The outermost context of a failed job. It carries the stored report, the
 /// operator summary and the label diagnostic for the activity log.
 #[derive(Debug)]
 pub(crate) struct Failed {

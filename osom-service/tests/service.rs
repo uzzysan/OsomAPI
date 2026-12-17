@@ -145,6 +145,31 @@ async fn scoped_caller_cannot_read_admin_or_other_jobs() {
             .status(),
         401
     );
+    // Poll an older job containing private diagnostics with a non-admin token.
+    let stored = json!({"code":"column_invalid", "field":"private_column",
+        "names":["private_input"], "message":"private_column", "row":3,
+        "reason":"invalid_value", "extra":"private_metadata"});
+    sqlx::query("UPDATE jobs SET state='failed',failure=? WHERE id=?")
+        .bind(stored.to_string())
+        .bind(id)
+        .execute(&t.app.db)
+        .await
+        .unwrap();
+    let polled: Value = t
+        .client
+        .get(format!("{}/api/jobs/{id}", t.url))
+        .bearer_auth(CALLER)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!polled.to_string().contains("private_"));
+    assert_eq!(polled["failure"]["row"], 3);
+    assert_eq!(polled["failure"]["code"], "column_invalid");
     ep["enabled"] = json!(false);
     t.save(&ep).await;
     assert_eq!(
@@ -720,8 +745,8 @@ async fn mapping_labels_stay_in_admin_events_and_values_stay_private() {
         .await;
     let job = service.run(&submitted).await;
     assert_eq!(job["state"], "failed");
-    // The caller may learn which configured field failed, never what was sent.
-    assert_eq!(job["failure"]["field"], "day");
+    assert!(job["failure"].get("field").is_none());
+    assert!(!job.to_string().contains("day"));
     assert!(!job.to_string().contains("PRIVATE"));
     let events: Vec<Value> = service
         .client
@@ -749,7 +774,7 @@ async fn callers_receive_a_structured_failure_without_values_or_secrets() {
     let t = TestApp::new().await;
     t.save(&t.endpoint()).await;
 
-    // A later record fails; the position and the configured label identify it.
+    // A later record fails; keep its position without naming the missing field.
     let submitted = t
         .submit(
             r#"[{"customer":"PRIVATE","day":"05.10.2026","amount":"12.30"},{"customer":"PRIVATE","day":"05.10.2026"}]"#,
@@ -766,12 +791,12 @@ async fn callers_receive_a_structured_failure_without_values_or_secrets() {
             "message": "An inbound value does not satisfy the configured field.",
             "retryable": false,
             "side": "inbound",
-            "field": "amount",
             "reason": "missing_required",
             "row": 2
         })
     );
     assert!(!job.to_string().contains("PRIVATE"));
+    assert!(!job.to_string().contains("amount"));
 
     // The inbound value is valid; the destination column refuses its precision.
     let mut ep = t.endpoint();
@@ -781,12 +806,13 @@ async fn callers_receive_a_structured_failure_without_values_or_secrets() {
     let job = t.run(&submitted).await;
     assert_eq!(job["failure"]["code"], "column_invalid");
     assert_eq!(job["failure"]["side"], "column");
-    assert_eq!(job["failure"]["field"], "total");
+    assert!(job["failure"].get("field").is_none());
+    assert!(!job.to_string().contains("total"));
     assert_eq!(job["failure"]["reason"], "invalid_value");
     assert_eq!(job["failure"]["row"], 1);
     assert!(!job["failure"].to_string().contains("12.30"));
 
-    // Keys the caller sent are theirs to read back; values never are.
+    // Unexpected keys can themselves be private or match destination names.
     let submitted = t
         .submit(
             r#"{"customer":"PRIVATE","day":"05.10.2026","amount":"12.30","bonus":"PRIVATE"}"#,
@@ -796,7 +822,8 @@ async fn callers_receive_a_structured_failure_without_values_or_secrets() {
         .await;
     let job = t.run(&submitted).await;
     assert_eq!(job["failure"]["code"], "unexpected_fields");
-    assert_eq!(job["failure"]["names"], json!(["bonus"]));
+    assert!(job["failure"].get("names").is_none());
+    assert!(!job.to_string().contains("bonus"));
     assert!(!job["failure"].to_string().contains("PRIVATE"));
 
     for (body, mime, code) in [

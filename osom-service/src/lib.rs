@@ -321,15 +321,19 @@ async fn delete_provider(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn job_json(r: &sqlx::sqlite::SqliteRow) -> Value {
-    json!({"id":r.get::<String,_>("id"),"endpoint":r.get::<String,_>("endpoint"),"state":r.get::<String,_>("state"),"route":r.get::<String,_>("route"),"error":r.get::<Option<String>,_>("error"),"rows":r.get::<i64,_>("row_count"),"attempts":r.get::<i64,_>("attempts"),"created_at":r.get::<String,_>("created_at"),"updated_at":r.get::<String,_>("updated_at"),"failure":failure(r)})
+fn job_json(r: &sqlx::sqlite::SqliteRow, failure: Option<Value>) -> Value {
+    json!({"id":r.get::<String,_>("id"),"endpoint":r.get::<String,_>("endpoint"),"state":r.get::<String,_>("state"),"route":r.get::<String,_>("route"),"error":r.get::<Option<String>,_>("error"),"rows":r.get::<i64,_>("row_count"),"attempts":r.get::<i64,_>("attempts"),"created_at":r.get::<String,_>("created_at"),"updated_at":r.get::<String,_>("updated_at"),"failure":failure})
 }
 async fn list_jobs(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     app.admin(&h)?;
     let rows = sqlx::query("SELECT * FROM jobs ORDER BY created_at DESC,rowid DESC LIMIT 200")
         .fetch_all(&app.db)
         .await?;
-    Ok(Json(json!(rows.iter().map(job_json).collect::<Vec<_>>())))
+    let jobs = rows
+        .iter()
+        .map(|row| job_json(row, failure(row)))
+        .collect::<Vec<_>>();
+    Ok(Json(json!(jobs)))
 }
 async fn get_job(
     State(app): State<App>,
@@ -349,9 +353,10 @@ async fn get_job(
             "Job belongs to another caller".into(),
         ));
     }
-    Ok(Json(job_json(&row)))
+    let report = failure::<failure::CallerFailure>(&row).map(|facts| json!(facts.into_report()));
+    Ok(Json(job_json(&row, report)))
 }
-fn failure(r: &sqlx::sqlite::SqliteRow) -> Option<Value> {
+fn failure<T: serde::de::DeserializeOwned>(r: &sqlx::sqlite::SqliteRow) -> Option<T> {
     serde_json::from_str(r.get::<Option<String>, _>("failure").as_deref()?).ok()
 }
 async fn list_events(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
