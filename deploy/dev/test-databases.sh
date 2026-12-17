@@ -22,7 +22,7 @@ export POSTGRES_PASSWORD="$OSOM_TEST_DB_PASSWORD" MYSQL_ROOT_PASSWORD="$OSOM_TES
 run_container() {
   local attempt
   for attempt in 1 2 3 4 5; do
-    if output=$(docker run --rm -d "$@" 2>&1); then
+    if output=$(docker run --rm -d "$@"); then
       printf '%s' "$output"
       return 0
     fi
