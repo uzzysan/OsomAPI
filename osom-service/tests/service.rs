@@ -721,6 +721,11 @@ async fn configuration_guards_body_limit_and_ui_are_available() {
         .unwrap();
     assert!(html.contains("Inbound fields"));
     assert!(html.contains("/assets/admin.js"));
+    assert!(html.contains("/assets/osom.svg"));
+    let icon = t.client.get(format!("{}/assets/osom.svg", t.url)).send().await.unwrap();
+    assert_eq!(icon.status(), 200);
+    assert_eq!(icon.headers()["content-type"], "image/svg+xml");
+    assert!(icon.text().await.unwrap().starts_with("<svg"));
     assert!(!html.contains(TOKEN));
     let mut ep: Endpoint = serde_json::from_value(t.endpoint()).unwrap();
     ep.fields[2].format = "2".into();

@@ -105,11 +105,20 @@ function translatePage() {
 }
 
 // Auto follows the system until the user picks a scheme.
-function applyTheme() {
-  const theme = stored('osom-theme', 'auto');
+function applyTheme(value = stored('osom-theme', 'auto')) {
+  const theme = value === 'light' || value === 'dark' ? value : 'auto';
   document.documentElement.dataset.theme = theme;
-  const control = byId('theme');
-  if (control) control.value = theme;
+  byId('theme').value = theme;
+  byId('theme-icon').textContent = { auto: '◐', light: '☀', dark: '☾' }[theme];
+}
+
+function labelPreferences() {
+  const button = byId('language');
+  button.textContent = language === 'pl' ? 'EN' : 'PL';
+  button.title = language === 'pl' ? 'EN: Przełącz na angielski' : 'PL: Switch to Polish';
+  button.setAttribute('aria-label', button.title);
+  const theme = byId('theme');
+  theme.title = `${t('Theme')}: ${theme.selectedOptions[0].textContent}`;
 }
 
 /** @typedef {{name:string, data_type:string, format:string, required:boolean}} Field */
@@ -547,19 +556,21 @@ function startConsole() {
   let pythonTransforms = false;
 
   // Language and theme are device settings; they never touch stored data.
-  byId('language').value = language;
-  byId('language').onchange = (event) => {
-    language = event.target.value;
+  labelPreferences();
+  byId('language').onclick = () => {
+    language = language === 'pl' ? 'en' : 'pl';
     store('osom-language', language);
     translatePage();
+    labelPreferences();
     renderEndpoints();
     updateRows();
     renderProviders();
     if (!byId('history').hidden) renderHistory();
   };
   byId('theme').onchange = (event) => {
+    applyTheme(event.target.value);
     store('osom-theme', event.target.value);
-    applyTheme();
+    labelPreferences();
   };
 
   async function api(path, method = 'GET', body) {
@@ -1380,6 +1391,7 @@ function dictionary() {
     'Attempt history': 'Historia prób',
     'LLM connections': 'Połączenia z modelami',
     'Lock console': 'Zablokuj konsolę',
+    'Switch to Polish': 'Przełącz na polski',
     Language: 'Język',
     Theme: 'Motyw',
     Auto: 'Automatyczny',

@@ -214,8 +214,9 @@ endpoint caller token or the admin token can read a report.
 
 ### Console settings
 
-The console is in English with a Polish language switch. A theme control chooses
-Auto, Light or Dark. Both choices are stored in the browser only. The console asks
+The language button shows the language you can switch to (PL or EN). The theme
+selector offers Auto (follow the system), Light and Dark. Explicit choices override
+the system theme. Both settings are saved only in this browser. The console asks
 `GET /api/capabilities` (admin token) whether this build runs Python. On a build
 that does not, the script editor says so and a saved script must be cleared before
 the endpoint can be saved.

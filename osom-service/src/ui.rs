@@ -6,6 +6,7 @@ pub fn page() -> String {
             meta {charset:"utf-8"}
             meta {name:"viewport",content:"width=device-width, initial-scale=1"}
             title {"OsomAPI · Endpoint console"}
+            link {rel:"icon",href:"/assets/osom.svg",r#type:"image/svg+xml"}
             link {rel:"stylesheet",href:"/assets/admin.css"}
             script {src:"/assets/admin.js",defer:true}
         }
@@ -18,21 +19,17 @@ pub fn page() -> String {
                     button {"data-tab":"providers","LLM connections"}
                 }
                 div {class:"prefs",
-                    label {"Language"
-                        select {id:"language",
-                            option {value:"en","English"}
-                            option {value:"pl","Polski"}
-                        }
-                    }
-                    label {"Theme"
-                        select {id:"theme",
+                    button {id:"language",r#type:"button","aria-label":"Switch to Polish","PL"}
+                    div {class:"theme-picker",
+                        span {id:"theme-icon","aria-hidden":"true","◐"}
+                        select {id:"theme","aria-label":"Theme",
                             option {value:"auto","Auto"}
                             option {value:"light","Light"}
                             option {value:"dark","Dark"}
                         }
                     }
                 }
-                button {id:"logout",hidden:true,"Lock console"}
+                button {id:"logout",hidden:true,title:"Lock console","aria-label":"Lock console","Lock console"}
             }
             main {
                 section {id:"login",class:"sheet",

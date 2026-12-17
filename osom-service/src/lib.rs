@@ -81,6 +81,10 @@ impl App {
                     )
                 }),
             )
+            .route(
+                "/assets/osom.svg",
+                get(|| async { ([("content-type", "image/svg+xml")], include_str!("osom.svg")) }),
+            )
             .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
             .route("/readyz", get(ready))
             .route("/api/endpoints", get(list_endpoints))
