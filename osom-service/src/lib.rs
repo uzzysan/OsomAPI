@@ -1,4 +1,5 @@
 mod destination;
+pub mod failure;
 pub mod model;
 mod provider;
 mod store;
@@ -7,6 +8,7 @@ mod transform;
 mod ui;
 
 use anyhow::{ensure, Context};
+use failure::{Failed, InputIssue, Refusal};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
@@ -91,6 +93,7 @@ impl App {
                 "/api/providers/{name}",
                 axum::routing::put(save_provider).delete(delete_provider),
             )
+            .route("/api/capabilities", get(capabilities))
             .route("/api/jobs", get(list_jobs))
             .route("/api/jobs/{id}", get(get_job))
             .route("/api/jobs/{id}/retry", post(retry_job))
@@ -147,6 +150,10 @@ impl From<sqlx::Error> for ApiError {
             "State database operation failed".into(),
         )
     }
+}
+async fn capabilities(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    app.admin(&h)?;
+    Ok(Json(json!({"python_transforms": cfg!(not(any(feature = "hosted", not(windows))))})))
 }
 fn invalid(e: impl std::fmt::Display) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, e.to_string())
@@ -315,7 +322,7 @@ async fn delete_provider(
 }
 
 fn job_json(r: &sqlx::sqlite::SqliteRow) -> Value {
-    json!({"id":r.get::<String,_>("id"),"endpoint":r.get::<String,_>("endpoint"),"state":r.get::<String,_>("state"),"route":r.get::<String,_>("route"),"error":r.get::<Option<String>,_>("error"),"rows":r.get::<i64,_>("row_count"),"attempts":r.get::<i64,_>("attempts"),"created_at":r.get::<String,_>("created_at"),"updated_at":r.get::<String,_>("updated_at")})
+    json!({"id":r.get::<String,_>("id"),"endpoint":r.get::<String,_>("endpoint"),"state":r.get::<String,_>("state"),"route":r.get::<String,_>("route"),"error":r.get::<Option<String>,_>("error"),"rows":r.get::<i64,_>("row_count"),"attempts":r.get::<i64,_>("attempts"),"created_at":r.get::<String,_>("created_at"),"updated_at":r.get::<String,_>("updated_at"),"failure":failure(r)})
 }
 async fn list_jobs(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     app.admin(&h)?;
@@ -329,7 +336,7 @@ async fn get_job(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let row = sqlx::query("SELECT id,endpoint,state,route,error,row_count,attempts,created_at,updated_at,token_hash FROM jobs WHERE id=?")
+    let row = sqlx::query("SELECT id,endpoint,state,route,error,failure,row_count,attempts,created_at,updated_at,token_hash FROM jobs WHERE id=?")
         .bind(id)
         .fetch_optional(&app.db)
         .await?
@@ -343,6 +350,9 @@ async fn get_job(
         ));
     }
     Ok(Json(job_json(&row)))
+}
+fn failure(r: &sqlx::sqlite::SqliteRow) -> Option<Value> {
+    serde_json::from_str(r.get::<Option<String>, _>("failure").as_deref()?).ok()
 }
 async fn list_events(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     app.admin(&h)?;
@@ -358,7 +368,7 @@ async fn retry_job(
 ) -> Result<StatusCode, ApiError> {
     app.admin(&h)?;
     let endpoint: Option<String> = sqlx::query_scalar(
-        "UPDATE jobs SET state='queued',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state='failed' AND (payload IS NOT NULL OR prepared IS NOT NULL) RETURNING endpoint",
+        "UPDATE jobs SET state='queued',error=NULL,failure=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state='failed' AND (payload IS NOT NULL OR prepared IS NOT NULL) RETURNING endpoint",
     )
     .bind(&id)
     .fetch_optional(&app.db)
@@ -487,6 +497,7 @@ pub async fn process_next(app: &App) -> anyhow::Result<bool> {
     let Some(row) = row else { return Ok(false) };
     let id: String = row.get("id");
     let endpoint: String = row.get("endpoint");
+    let snapshot: Option<Endpoint> = serde_json::from_str(row.get::<&str, _>("snapshot")).ok();
     let result = process_job(app, &row).await;
     match result {
         Ok(count) => {
@@ -504,13 +515,23 @@ pub async fn process_next(app: &App) -> anyhow::Result<bool> {
             tracing::info!(job_id=%id,endpoint=%endpoint,rows=count,"Job succeeded");
         }
         Err(e) => {
-            // Only intentionally sanitized stage errors enter history, never provider bodies or DB errors.
+            // Only sanitized stage errors enter history and reports, never
+            // provider bodies or DB errors.
             let detail = e.to_string();
+            let report = e
+                .downcast_ref::<Failed>()
+                .map(|failed| failed.report.clone())
+                .unwrap_or_else(|| failure::Report::from_error(&e, snapshot.as_ref()));
+            let diagnostic = e
+                .downcast_ref::<Failed>()
+                .and_then(|failed| failed.detail.clone())
+                .unwrap_or_else(|| detail.clone());
             let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query(
-                "UPDATE jobs SET state='failed',error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                "UPDATE jobs SET state='failed',error=?,failure=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             )
             .bind(&detail)
+            .bind(report.to_json())
             .bind(&id)
             .execute(&mut *tx)
             .await?;
@@ -520,9 +541,7 @@ pub async fn process_next(app: &App) -> anyhow::Result<bool> {
             .bind(&id)
             .bind(&endpoint)
             .bind(
-                e.downcast_ref::<model::MappingIssue>()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| detail.clone()),
+                diagnostic,
             )
             .execute(&mut *tx)
             .await?;
@@ -541,9 +560,7 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
         if let Some(raw) = &raw {
             store::archive(&ep.raw_database, id, &ep.name, row.get("content_type"), raw)
                 .await
-                .map_err(|_| {
-                    anyhow::anyhow!("Raw archive write failed; input is retained for retry")
-                })?;
+                .map_err(|_| InputIssue::new(Refusal::ArchiveFailed).context("Raw archive write failed; input is retained for retry"))?;
         }
     }
     let prepared: Option<String> = row.get("prepared");
@@ -565,7 +582,9 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
                         .bind(id)
                         .execute(&app.db)
                         .await?;
-                    return Err(validation.context(
+                    return Err(Failed::wrap(
+                        validation,
+                        &ep,
                         "Mapping script failed; the LLM fallback cannot replace the configured transformation",
                     ));
                 }
@@ -576,7 +595,9 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
                     .execute(&app.db)
                     .await?;
                 let Some(provider_snapshot) = p else {
-                    return Err(validation.context(
+                    return Err(Failed::wrap(
+                        validation,
+                        &ep,
                         "Input does not match the inbound schema and no LLM fallback is configured",
                     ));
                 };
@@ -588,7 +609,7 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
                 let mut feedback = validation.to_string();
                 let mut extracted = None;
                 for _ in 0..2 {
-                    let value=provider::extract(&app.client,&p,&ep,&raw,&feedback).await.map_err(|_|anyhow::anyhow!("LLM request failed; check provider URL, credentials, model and availability"))?;
+                    let value=provider::extract(&app.client,&p,&ep,&raw,&feedback).await.map_err(|_| InputIssue::new(Refusal::LlmUnavailable).context("LLM request failed; check provider URL, credentials, model and availability"))?;
                     let validated = serde_json::from_str(&value)
                         .map_err(|_| anyhow::anyhow!("Return valid JSON without prose"))
                         .and_then(|v| model::validate_output(&ep, v));
@@ -601,9 +622,7 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
                     }
                 }
                 (
-                    extracted.context(
-                        "LLM output failed destination validation after corrective retry",
-                    )?,
+                    extracted.ok_or_else(|| InputIssue::new(Refusal::LlmInvalidOutput).context("LLM output failed destination validation after corrective retry"))?,
                     "llm",
                 )
             }
@@ -627,7 +646,11 @@ async fn process_job(app: &App, row: &sqlx::sqlite::SqliteRow) -> anyhow::Result
             tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
         }
     }
-    ensure!(delivered,"Database delivery failed after 3 attempts; mapped rows retained for retry. Check connection, table, column types and permissions");
+    if !delivered {
+        return Err(InputIssue::new(Refusal::DestinationUnavailable).context(
+            "Database delivery failed after 3 attempts; mapped rows retained for retry. Check connection, table, column types and permissions",
+        ));
+    }
     Ok(rows.len())
 }
 

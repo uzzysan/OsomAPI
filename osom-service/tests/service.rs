@@ -482,6 +482,8 @@ async fn bad_llm_output_fails_without_writing_rows_and_is_logged() {
     let j = t.run(&s).await;
     assert_eq!(j["state"], "failed");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(j["failure"]["code"], "llm_invalid_output");
+    assert_eq!(j["failure"]["retryable"], false);
     assert!(!t.dir.path().join("results.db").exists());
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE action='failed'")
         .fetch_one(&t.app.db)
@@ -718,8 +720,9 @@ async fn mapping_labels_stay_in_admin_events_and_values_stay_private() {
         .await;
     let job = service.run(&submitted).await;
     assert_eq!(job["state"], "failed");
+    // The caller may learn which configured field failed, never what was sent.
+    assert_eq!(job["failure"]["field"], "day");
     assert!(!job.to_string().contains("PRIVATE"));
-    assert!(!job.to_string().contains("day"));
     let events: Vec<Value> = service
         .client
         .get(format!("{}/api/events", service.url))
@@ -740,4 +743,147 @@ async fn mapping_labels_stay_in_admin_events_and_values_stay_private() {
         .unwrap()
         .contains("Inbound field \"day\""));
     assert!(!failure.to_string().contains("PRIVATE"));
+}
+#[tokio::test]
+async fn callers_receive_a_structured_failure_without_values_or_secrets() {
+    let t = TestApp::new().await;
+    t.save(&t.endpoint()).await;
+
+    // A later record fails; the position and the configured label identify it.
+    let submitted = t
+        .submit(
+            r#"[{"customer":"PRIVATE","day":"05.10.2026","amount":"12.30"},{"customer":"PRIVATE","day":"05.10.2026"}]"#,
+            "application/json",
+            None,
+        )
+        .await;
+    let job = t.run(&submitted).await;
+    assert_eq!(job["state"], "failed");
+    assert_eq!(
+        job["failure"],
+        json!({
+            "code": "field_invalid",
+            "message": "An inbound value does not satisfy the configured field.",
+            "retryable": false,
+            "side": "inbound",
+            "field": "amount",
+            "reason": "missing_required",
+            "row": 2
+        })
+    );
+    assert!(!job.to_string().contains("PRIVATE"));
+
+    // The inbound value is valid; the destination column refuses its precision.
+    let mut ep = t.endpoint();
+    ep["mappings"][2]["format"] = json!("0");
+    t.save(&ep).await;
+    let submitted = t.submit(valid(), "application/json", None).await;
+    let job = t.run(&submitted).await;
+    assert_eq!(job["failure"]["code"], "column_invalid");
+    assert_eq!(job["failure"]["side"], "column");
+    assert_eq!(job["failure"]["field"], "total");
+    assert_eq!(job["failure"]["reason"], "invalid_value");
+    assert_eq!(job["failure"]["row"], 1);
+    assert!(!job["failure"].to_string().contains("12.30"));
+
+    // Keys the caller sent are theirs to read back; values never are.
+    let submitted = t
+        .submit(
+            r#"{"customer":"PRIVATE","day":"05.10.2026","amount":"12.30","bonus":"PRIVATE"}"#,
+            "application/json",
+            None,
+        )
+        .await;
+    let job = t.run(&submitted).await;
+    assert_eq!(job["failure"]["code"], "unexpected_fields");
+    assert_eq!(job["failure"]["names"], json!(["bonus"]));
+    assert!(!job["failure"].to_string().contains("PRIVATE"));
+
+    for (body, mime, code) in [
+        (r#"{"customer":"#, "application/json", "invalid_json"),
+        (valid(), "text/csv", "content_type_mismatch"),
+        ("[]", "application/json", "record_count"),
+        ("42", "application/json", "invalid_shape"),
+    ] {
+        let submitted = t.submit(body, mime, None).await;
+        let job = t.run(&submitted).await;
+        assert_eq!(job["failure"]["code"], code, "{body}");
+        assert_eq!(job["failure"]["retryable"], false);
+        assert!(job["failure"].get("field").is_none());
+        assert!(job["failure"].get("row").is_none());
+    }
+
+    // Only the accepting caller or the admin reads a failure.
+    let id = submitted["job_id"].as_str().unwrap();
+    let status = t
+        .client
+        .get(format!("{}/api/jobs/{id}", t.url))
+        .bearer_auth("another-caller-token-long-enough")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn unavailable_services_report_a_retryable_failure_and_retry_clears_it() {
+    let t = TestApp::new().await;
+    let mut ep = t.endpoint();
+    ep["destination"]["database"] =
+        json!(t.dir.path().join("missing").join("results.db").join("rows"));
+    t.save(&ep).await;
+    let submitted = t.submit(valid(), "application/json", None).await;
+    let job = t.run(&submitted).await;
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["failure"]["code"], "destination_unavailable");
+    assert_eq!(job["failure"]["retryable"], true);
+    let id = submitted["job_id"].as_str().unwrap();
+    let retry = t
+        .client
+        .post(format!("{}/api/jobs/{id}/retry", t.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 202);
+    let queued: Value = t.job(id).await;
+    assert_eq!(queued["state"], "queued");
+    assert!(queued["failure"].is_null());
+    assert!(queued["error"].is_null());
+}
+
+#[tokio::test]
+async fn capabilities_state_whether_python_runs_and_need_the_admin_token() {
+    let t = TestApp::new().await;
+    t.put(
+        "/api/providers/unreachable",
+        &json!({"name":"unreachable","kind":"openai_compatible","base_url":"http://127.0.0.1:9","model":"none"}),
+    )
+    .await;
+    let mut ep = t.endpoint();
+    ep["provider"] = json!("unreachable");
+    t.save(&ep).await;
+    let submitted = t.submit("unstructured input", "text/plain", None).await;
+    let job = t.run(&submitted).await;
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["failure"]["code"], "llm_unavailable");
+    assert_eq!(job["failure"]["retryable"], true);
+    let url = format!("{}/api/capabilities", t.url);
+    let status = t.client.get(&url).send().await.unwrap().status();
+    assert_eq!(status, 401);
+    let capabilities: Value = t
+        .client
+        .get(&url)
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        capabilities,
+        json!({"python_transforms": cfg!(not(any(feature = "hosted", not(windows))))})
+    );
 }

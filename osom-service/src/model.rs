@@ -1,3 +1,4 @@
+use crate::failure::{truncate_names, InputIssue, Reason, Refusal, Side};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{NaiveDate, NaiveDateTime};
 use rust_decimal::Decimal;
@@ -392,26 +393,30 @@ pub fn records(value: Value) -> Result<Vec<Value>> {
     } else if let Value::Array(v) = value {
         v
     } else {
-        bail!("Expected an object or array of objects");
+        return Err(InputIssue::new(Refusal::InvalidShape));
     };
-    ensure!(
-        !rows.is_empty() && rows.len() <= 10_000,
-        "Expected 1–10000 records"
-    );
-    ensure!(
-        rows.iter().all(Value::is_object),
-        "Every record must be an object"
-    );
+    if rows.is_empty() || rows.len() > 10_000 {
+        return Err(InputIssue::new(Refusal::RecordCount));
+    }
+    if !rows.iter().all(Value::is_object) {
+        return Err(InputIssue::new(Refusal::InvalidShape));
+    }
     Ok(rows)
 }
 
-// Only configured labels and a fixed reason may reach the admin activity log.
-#[derive(Debug)]
+// Only configured labels and a fixed reason may reach the admin activity log
+// and the caller's failure report.
+#[derive(Clone, Debug)]
 pub(crate) struct MappingIssue {
-    message: String,
+    pub(crate) message: String,
+    pub(crate) refusal: Refusal,
+    pub(crate) label: Option<(Side, String)>,
+    pub(crate) reason: Option<Reason>,
+    pub(crate) row: Option<usize>,
+    pub(crate) names: Vec<String>,
     // A failing transform is final: the value it should have produced does not
     // exist, so re-extraction by a language model cannot stand in for it.
-    blocking: bool,
+    pub(crate) blocking: bool,
 }
 
 impl MappingIssue {
@@ -420,6 +425,8 @@ impl MappingIssue {
     }
 }
 
+impl std::error::Error for MappingIssue {}
+
 impl std::fmt::Display for MappingIssue {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)
@@ -427,10 +434,16 @@ impl std::fmt::Display for MappingIssue {
 }
 
 fn script_issue(source: &str, column: &str, reason: &str) -> anyhow::Error {
-    anyhow::anyhow!("mapping script failed").context(MappingIssue {
+    MappingIssue {
         message: format!("Mapping script {source:?} for {column:?}: {reason}"),
         blocking: true,
-    })
+        refusal: Refusal::ScriptFailed,
+        label: Some((Side::Inbound, source.to_owned())),
+        reason: None,
+        row: None,
+        names: Vec::new(),
+    }
+    .into()
 }
 
 /// Column schema for the model prompt. Script source stays on the endpoint.
@@ -449,17 +462,46 @@ pub(crate) fn prompt_mappings(ep: &Endpoint) -> Vec<Value> {
         .collect()
 }
 
-fn map_value(value: &Value, field: &Field, coerce: bool, side: &str) -> Result<Value> {
-    typed(value, field, coerce).with_context(|| {
-        let reason = if value.is_null() {
-            "required value is missing or null".to_string()
-        } else {
-            format!("expected {:?} with the configured format", field.data_type)
-        };
+fn map_value(
+    value: &Value,
+    field: &Field,
+    coerce: bool,
+    side: Side,
+    row: usize,
+) -> Result<Value> {
+    // A null value only fails a required field, so every other failure is the value itself.
+    let (reason, explanation) = if value.is_null() {
+        (
+            Reason::MissingRequired,
+            "required value is missing or null",
+        )
+    } else {
+        (
+            Reason::InvalidValue,
+            "expected the configured type and format",
+        )
+    };
+    typed(value, field, coerce).map_err(|_| {
         MappingIssue {
-            message: format!("{side} {:?}: {reason}", field.name),
+            message: format!(
+                "{} {:?}: {explanation}",
+                match side {
+                    Side::Inbound => "Inbound field",
+                    Side::Column => "Destination column",
+                },
+                field.name
+            ),
             blocking: false,
+            refusal: match side {
+                Side::Inbound => Refusal::FieldInvalid,
+                Side::Column => Refusal::ColumnInvalid,
+            },
+            label: Some((side, field.name.clone())),
+            reason: Some(reason),
+            row: Some(row),
+            names: Vec::new(),
         }
+        .into()
     })
 }
 
@@ -468,102 +510,132 @@ pub fn direct(ep: &Endpoint, raw: &[u8], content_type: &str) -> Result<Vec<Value
     let generic = ["", "application/octet-stream"].contains(&mime);
     let rows = match ep.input_format.as_str() {
         "json" => {
-            ensure!(
-                generic || mime == "application/json" || mime.ends_with("+json"),
-                "Content-Type does not match JSON input"
-            );
-            records(serde_json::from_slice(raw).context("Input is not valid JSON")?)?
+            if !(generic || mime == "application/json" || mime.ends_with("+json")) {
+                return Err(InputIssue::new(Refusal::ContentTypeMismatch));
+            }
+            records(serde_json::from_slice(raw).map_err(|_| InputIssue::new(Refusal::InvalidJson))?)?
         }
         "csv" => {
-            ensure!(
-                generic || mime == "text/csv",
-                "Content-Type does not match CSV input"
-            );
+            if !(generic || mime == "text/csv") {
+                return Err(InputIssue::new(Refusal::ContentTypeMismatch));
+            }
             let mut reader = csv::Reader::from_reader(raw);
-            let headers = reader.headers()?.clone();
+            let headers = reader
+                .headers()
+                .map_err(|_| InputIssue::new(Refusal::InvalidCsv))?
+                .clone();
             let unique: HashSet<_> = headers.iter().collect();
-            ensure!(unique.len() == headers.len(), "Duplicate CSV headers");
+            if unique.len() != headers.len() {
+                return Err(InputIssue::new(Refusal::DuplicateCsvHeader));
+            }
             let mut rows = Vec::new();
-            for row in reader.records() {
-                let row = row?;
+            for record in reader.records() {
+                let record = record.map_err(|_| InputIssue::new(Refusal::InvalidCsv))?;
                 rows.push(Value::Object(
                     headers
                         .iter()
-                        .zip(row.iter())
+                        .zip(record.iter())
                         .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
                         .collect(),
                 ));
-                ensure!(rows.len() <= 10_000, "Too many CSV records");
+                if rows.len() > 10_000 {
+                    return Err(InputIssue::new(Refusal::RecordCount));
+                }
             }
-            ensure!(!rows.is_empty(), "No CSV records");
+            if rows.is_empty() {
+                return Err(InputIssue::new(Refusal::RecordCount));
+            }
             rows
         }
-        _ => bail!("Unsupported input format"),
+        _ => return Err(InputIssue::new(Refusal::InvalidShape)),
     };
     let mut scripts = crate::transform::Pool::default();
     rows.into_iter()
-        .map(|row| {
-            let obj = row.as_object().context("Expected record")?;
-            if !ep.allow_extra_fields {
-                ensure!(
-                    obj.keys()
-                        .all(|key| ep.fields.iter().any(|f| &f.name == key)),
-                    "Unexpected inbound fields"
-                );
-            }
-            let mut normalized = Map::new();
-            for f in &ep.fields {
-                normalized.insert(
-                    f.name.clone(),
-                    map_value(
-                        obj.get(&f.name)
-                            .filter(|value| {
-                                ep.input_format != "csv"
-                                    || f.required
-                                    || value.as_str() != Some("")
-                            })
-                            .unwrap_or(&Value::Null),
-                        f,
-                        ep.input_format == "csv",
-                        "Inbound field",
-                    )?,
-                );
-            }
-            let mut mapped = Map::new();
-            for m in &ep.mappings {
-                let source = ep
-                    .fields
-                    .iter()
-                    .find(|f| f.name == m.source)
-                    .context("Missing source field")?;
-                let mut v = normalized[&m.source].clone();
-                if crate::transform::active(&m.script) {
-                    v = scripts.apply(&m.script, &v).map_err(|err| {
-                        script_issue(&m.source, &m.column.name, &err.to_string())
-                    })?;
-                } else if !v.is_null() && source.data_type == m.column.data_type {
-                    if source.data_type == DataType::Date {
-                        v = Value::String(
-                            NaiveDate::parse_from_str(v.as_str().unwrap(), &source.format)?
-                                .format(&m.column.format)
-                                .to_string(),
-                        );
-                    } else if source.data_type == DataType::Datetime {
-                        v = Value::String(
-                            NaiveDateTime::parse_from_str(v.as_str().unwrap(), &source.format)?
-                                .format(&m.column.format)
-                                .to_string(),
-                        );
-                    }
-                }
-                mapped.insert(
-                    m.column.name.clone(),
-                    map_value(&v, &m.column, true, "Destination column")?,
-                );
-            }
-            Ok(Value::Object(mapped))
+        .enumerate()
+        .map(|(position, row)| {
+            convert_row(ep, &mut scripts, row, position + 1)
         })
         .collect()
+}
+
+fn convert_row(
+    ep: &Endpoint,
+    scripts: &mut crate::transform::Pool,
+    row: Value,
+    row_number: usize,
+) -> Result<Value> {
+    let obj = row.as_object().context("Expected record")?;
+    if !ep.allow_extra_fields {
+        let unknown: Vec<&str> = obj
+            .keys()
+            .filter(|key| !ep.fields.iter().any(|f| &f.name == *key))
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            return Err(MappingIssue {
+                message: "Unexpected inbound fields".into(),
+                blocking: false,
+                refusal: Refusal::UnexpectedFields,
+                label: None,
+                reason: None,
+                row: Some(row_number),
+                names: truncate_names(unknown),
+            }
+            .into());
+        }
+        }
+        let mut normalized = Map::new();
+        for f in &ep.fields {
+            normalized.insert(
+                f.name.clone(),
+                map_value(
+                    obj.get(&f.name)
+                        .filter(|value| {
+                            ep.input_format != "csv"
+                                || f.required
+                                || value.as_str() != Some("")
+                        })
+                        .unwrap_or(&Value::Null),
+                    f,
+                    ep.input_format == "csv",
+                    Side::Inbound,
+                        row_number,
+                )?,
+            );
+        }
+        let mut mapped = Map::new();
+        for m in &ep.mappings {
+            let source = ep
+                .fields
+                .iter()
+                .find(|f| f.name == m.source)
+                .context("Missing source field")?;
+            let mut v = normalized[&m.source].clone();
+            if crate::transform::active(&m.script) {
+                v = scripts.apply(&m.script, &v).map_err(|err| {
+                    script_issue(&m.source, &m.column.name, &err.to_string())
+                })?;
+            } else if !v.is_null() && source.data_type == m.column.data_type {
+                if source.data_type == DataType::Date {
+                    v = Value::String(
+                        NaiveDate::parse_from_str(v.as_str().unwrap(), &source.format)?
+                            .format(&m.column.format)
+                            .to_string(),
+                    );
+                } else if source.data_type == DataType::Datetime {
+                    v = Value::String(
+                        NaiveDateTime::parse_from_str(v.as_str().unwrap(), &source.format)?
+                            .format(&m.column.format)
+                            .to_string(),
+                    );
+                }
+            }
+            mapped.insert(
+                m.column.name.clone(),
+                map_value(&v, &m.column, true, Side::Column, row_number)?,
+            );
+    }
+    Ok(Value::Object(mapped))
 }
 
 pub fn validate_output(ep: &Endpoint, value: Value) -> Result<Vec<Value>> {

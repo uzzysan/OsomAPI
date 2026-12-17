@@ -170,6 +170,54 @@ Results themselves are delivered only to the destination database.
 `GET /api/jobs/<id>` permits the accepting caller or admin. Configuration, full
 history and retries require the admin token.
 
+### Failure reports for callers
+
+A failed job returns a `failure` object next to the existing `error` string, which
+is unchanged. Existing clients can ignore it. A report is built from a fixed set
+of values and never contains submitted values, provider replies, connection
+details or environment variable names.
+
+| Field | Meaning |
+| --- | --- |
+| `code` | One of the codes below |
+| `message` | A fixed sentence for the code |
+| `retryable` | `true` when waiting or sending the same request again can succeed |
+| `side`, `field` | The configured inbound field or destination column that failed |
+| `reason` | `missing_required` or `invalid_value` |
+| `row` | Position of the record in the request, counted from 1 |
+| `names` | For `unexpected_fields` only: up to five of the caller's own key names |
+
+| Code | When | Retryable |
+| --- | --- | --- |
+| `content_type_mismatch` | The Content-Type does not suit the endpoint input format | no |
+| `invalid_json`, `invalid_csv` | The body cannot be parsed | no |
+| `duplicate_csv_header` | The CSV header repeats a column name | no |
+| `invalid_shape` | The body is not an object or array of objects | no |
+| `record_count` | Fewer than 1 or more than 10,000 records | no |
+| `unexpected_fields` | Keys the endpoint does not define, when extra fields are not allowed | no |
+| `field_invalid` | An inbound value fails its configured field | no |
+| `column_invalid` | A mapped value fails its destination column | no |
+| `script_failed` | A transform script raised (desktop builds only) | no |
+| `llm_unavailable` | The language model could not be reached | yes |
+| `llm_invalid_output` | The language model did not return valid rows | no |
+| `destination_unavailable` | The destination database refused the write | yes |
+| `archive_failed` | The raw archive could not be written | yes |
+| `internal_error` | Anything else; the operator has to look | no |
+
+Jobs run after the `202` response, so poll `status_url` until `state` is
+`succeeded` or `failed`. The first bad record is reported; the whole request is
+all-or-nothing. With an `Idempotency-Key`, the same key and body return the same
+job, including its failure. Send a corrected body under a new key. Only the
+endpoint caller token or the admin token can read a report.
+
+### Console settings
+
+The console is in English with a Polish language switch. A theme control chooses
+Auto, Light or Dark. Both choices are stored in the browser only. The console asks
+`GET /api/capabilities` (admin token) whether this build runs Python. On a build
+that does not, the script editor says so and a saved script must be cleared before
+the endpoint can be saved.
+
 The state DB retains failed inputs/checkpoints for retry. An hourly purge removes
 terminal jobs and events older than `OSOM_RETENTION_DAYS` (default 30). Queued/running
 jobs are not purged. Raw archives, configuration versions and destination receipts

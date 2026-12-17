@@ -43,6 +43,17 @@ pub async fn migrate(db: &SqlitePool) -> Result<()> {
             id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, endpoint TEXT NOT NULL,
             action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     ").execute(db).await?;
+    // Earlier databases predate caller-visible failure reports.
+    let has_failure: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name='failure'",
+    )
+    .fetch_one(db)
+    .await?;
+    if has_failure == 0 {
+        sqlx::query("ALTER TABLE jobs ADD COLUMN failure TEXT")
+            .execute(db)
+            .await?;
+    }
     // One service process owns a state DB. Destination receipts make resumed delivery idempotent.
     sqlx::query("UPDATE jobs SET state='queued' WHERE state='running'")
         .execute(db)
