@@ -215,7 +215,8 @@ pub fn validate_endpoint(ep: &Endpoint) -> Result<()> {
         }
     }
     ensure!(
-        identifier(&ep.destination.table) && !ep.destination.table.starts_with("_osom"),
+        identifier(&ep.destination.table)
+            && !ep.destination.table.to_ascii_lowercase().starts_with("_osom"),
         "Invalid or reserved table name"
     );
     ensure!(
